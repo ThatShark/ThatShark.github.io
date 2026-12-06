@@ -57,7 +57,8 @@ const LANGUAGE_LABELS: Record<string, string> = {
 };
 
 const API_KEY_STORAGE_KEY = "shark_hub:gemini_api_key";
-const DEFAULT_GEMINI_MODEL = "gemini-2.0-flash";
+const MODEL_STORAGE_KEY = "shark_hub:gemini_model";
+const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 const MAX_TEXT_LENGTH = 30000;
 
 const SAMPLE_TECH_TEXT = `## Rate Limiter Middleware
@@ -129,6 +130,8 @@ export function Translator() {
   const [copied, setCopied] = useState<boolean>(false);
   const [savedApiKey, setSavedApiKey] = useState<string>("");
   const [apiKeyInput, setApiKeyInput] = useState<string>("");
+  const [savedModel, setSavedModel] = useState<string>(DEFAULT_GEMINI_MODEL);
+  const [modelInput, setModelInput] = useState<string>(DEFAULT_GEMINI_MODEL);
   const [isKeyPanelOpen, setIsKeyPanelOpen] = useState<boolean>(false);
   const [showApiKey, setShowApiKey] = useState<boolean>(false);
   const [keySavedToast, setKeySavedToast] = useState<boolean>(false);
@@ -148,6 +151,12 @@ export function Translator() {
       if (stored.length > 0) {
         setSavedApiKey(stored);
         setApiKeyInput(stored);
+      }
+      const storedModel =
+        window.localStorage.getItem(MODEL_STORAGE_KEY)?.trim() ?? "";
+      if (storedModel.length > 0) {
+        setSavedModel(storedModel);
+        setModelInput(storedModel);
       }
     } catch {
       // Ignore localStorage access errors in restricted browsing contexts
@@ -195,9 +204,13 @@ export function Translator() {
     }
 
     try {
+      const normalizedModel = modelInput.trim() || DEFAULT_GEMINI_MODEL;
       window.localStorage.setItem(API_KEY_STORAGE_KEY, trimmed);
+      window.localStorage.setItem(MODEL_STORAGE_KEY, normalizedModel);
       setSavedApiKey(trimmed);
       setApiKeyInput(trimmed);
+      setSavedModel(normalizedModel);
+      setModelInput(normalizedModel);
       setErrorState(null);
       setKeySavedToast(true);
       if (saveTimerRef.current) {
@@ -213,7 +226,18 @@ export function Translator() {
         message: "無法寫入瀏覽器 localStorage，請檢查瀏覽器隱私設定。",
       });
     }
-  }, [apiKeyInput]);
+  }, [apiKeyInput, modelInput]);
+
+  const handleModelChange = useCallback((value: string) => {
+    setModelInput(value);
+    const normalized = value.trim() || DEFAULT_GEMINI_MODEL;
+    setSavedModel(normalized);
+    try {
+      window.localStorage.setItem(MODEL_STORAGE_KEY, normalized);
+    } catch {
+      // Ignore localStorage access errors in restricted browsing contexts
+    }
+  }, []);
 
   const handleClearApiKey = useCallback(() => {
     try {
@@ -274,8 +298,9 @@ export function Translator() {
       "4. Output ONLY the translated text. Do not add explanations, notes, greetings, or surrounding quotes.",
     ].join("\n");
 
+    const activeModel = savedModel.trim() || DEFAULT_GEMINI_MODEL;
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      DEFAULT_GEMINI_MODEL
+      activeModel
     )}:generateContent?key=${encodeURIComponent(activeKey)}`;
 
     try {
@@ -366,7 +391,7 @@ export function Translator() {
     } finally {
       setIsTranslating(false);
     }
-  }, [sourceText, sourceLang, targetLang, isTranslating, savedApiKey]);
+  }, [sourceText, sourceLang, targetLang, isTranslating, savedApiKey, savedModel]);
 
   const handleSwapLanguages = useCallback(() => {
     const prevSource = sourceLang;
@@ -491,7 +516,7 @@ export function Translator() {
                     KEY: {maskApiKey(savedApiKey)}
                   </span>
                   <span className="text-[11px] text-[var(--text-muted)]">
-                    MODEL: {DEFAULT_GEMINI_MODEL}
+                    MODEL: {savedModel}
                   </span>
                 </>
               ) : (
@@ -589,6 +614,39 @@ export function Translator() {
                       </button>
                     )}
                   </div>
+                </div>
+
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <label
+                    htmlFor="gemini-model-input"
+                    className="shrink-0 font-mono text-[11px] text-[var(--text-secondary)] sm:w-14"
+                  >
+                    Model
+                  </label>
+                  <input
+                    id="gemini-model-input"
+                    type="text"
+                    value={modelInput}
+                    onChange={(e) => handleModelChange(e.target.value)}
+                    onBlur={() => {
+                      if (modelInput.trim().length === 0) {
+                        handleModelChange(DEFAULT_GEMINI_MODEL);
+                      }
+                    }}
+                    placeholder={DEFAULT_GEMINI_MODEL}
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-hover)] focus:outline-none sm:max-w-xs"
+                  />
+                  {modelInput.trim() !== DEFAULT_GEMINI_MODEL && (
+                    <button
+                      type="button"
+                      onClick={() => handleModelChange(DEFAULT_GEMINI_MODEL)}
+                      className="self-start rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] sm:self-auto"
+                    >
+                      重設預設
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
