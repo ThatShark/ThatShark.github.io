@@ -2,9 +2,9 @@ export type ViewId =
   | "home"
   | "pdf-organize"
   | "pdf-convert"
-  | "pdf-compress-diff"
+  | "pdf-compress"
+  | "pdf-compare"
   | "image-editor"
-  | "image-bg-remove"
   | "image-convert"
   | "audio-editor"
   | "text-processor"
@@ -18,6 +18,7 @@ export type ToolCategoryId = "pdf" | "image" | "audio" | "text-utils";
 export type ToolIconName =
   | "FileStack"
   | "FileOutput"
+  | "FileDown"
   | "FileDiff"
   | "SlidersHorizontal"
   | "Eraser"
@@ -94,28 +95,28 @@ export const TOOLS: ToolDefinition[] = [
     iconName: "FileOutput",
   },
   {
-    id: "pdf-compress-diff",
-    name: "PDF 壓縮與比較",
-    shortDesc: "純前端光柵重編碼 PDF 體積壓縮，以及雙文件同步翻頁與像素差異高亮比對。",
+    id: "pdf-compress",
+    name: "PDF 壓縮",
+    shortDesc: "純前端光柵重編碼 PDF 體積壓縮，支援預設檔位與 JPEG 品質／渲染倍率微調。",
     category: "pdf",
-    keywords: ["pdf", "compress", "diff", "compare", "overlay", "壓縮", "比較", "差異"],
+    keywords: ["pdf", "compress", "shrink", "jpeg", "壓縮", "瘦身"],
+    iconName: "FileDown",
+  },
+  {
+    id: "pdf-compare",
+    name: "PDF 比較",
+    shortDesc: "雙 PDF 文件同步翻頁並排檢視，以及像素級差異高亮比對。",
+    category: "pdf",
+    keywords: ["pdf", "diff", "compare", "overlay", "比較", "差異", "比對"],
     iconName: "FileDiff",
   },
   {
     id: "image-editor",
     name: "圖片編輯器",
-    shortDesc: "HTML5 Canvas 品質壓縮、縮放旋轉翻轉、互動式裁剪與文檔掃描增強。",
+    shortDesc: "HTML5 Canvas 品質壓縮、縮放旋轉翻轉、互動式裁剪、文檔掃描增強與本地端 AI 去背。",
     category: "image",
-    keywords: ["image", "edit", "crop", "resize", "compress", "rotate", "scan", "圖片", "編輯", "裁切", "壓縮", "掃描"],
+    keywords: ["image", "edit", "crop", "resize", "compress", "rotate", "scan", "ai", "background", "remove", "png", "圖片", "編輯", "裁切", "壓縮", "掃描", "去背", "透明"],
     iconName: "SlidersHorizontal",
-  },
-  {
-    id: "image-bg-remove",
-    name: "AI 去背",
-    shortDesc: "本地端 ONNX / WASM 自動移除圖片背景、左右對比檢視、背景預覽與透明 PNG 匯出。",
-    category: "image",
-    keywords: ["image", "ai", "background", "remove", "png", "去背", "透明"],
-    iconName: "Eraser",
   },
   {
     id: "image-convert",

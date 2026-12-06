@@ -27,28 +27,6 @@
   --diff-del-text: #fca5a5;
 }
 
-html.light {
-  --bg-canvas: #f8f8fa;
-  --bg-card: #ffffff;
-  --bg-elevated: #f4f4f5;
-  --bg-input: #fafafa;
-  --border-subtle: #e4e4e7;
-  --border-hover: #a1a1aa;
-  --text-primary: #09090b;
-  --text-secondary: #52525b;
-  --text-muted: #71717a;
-  --dot-color: rgba(9, 9, 11, 0.075);
-  --accent: #22c55e;
-  --accent-hover: #16a34a;
-  --accent-fg: #052e16;
-  --diff-add-bg: rgba(34, 197, 94, 0.13);
-  --diff-add-inline: rgba(34, 197, 94, 0.28);
-  --diff-add-text: #166534;
-  --diff-del-bg: rgba(239, 68, 68, 0.12);
-  --diff-del-inline: rgba(239, 68, 68, 0.26);
-  --diff-del-text: #991b1b;
-}
-
 * {
   box-sizing: border-box;
 }

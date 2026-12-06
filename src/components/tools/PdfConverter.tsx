@@ -38,7 +38,7 @@ import {
 } from "lucide-react";
 import { ToolShell } from "@/components/tools/ToolShell";
 
-type ConverterTab = "img-html-to-pdf" | "pdf-to-img" | "office-convert";
+type ConverterTab = "office-convert" | "img-html-to-pdf" | "pdf-to-img";
 type CreateSubMode = "images" | "html";
 type PageSizeMode = "A4" | "FIT_IMAGE";
 type MarginPt = 0 | 20 | 40;
@@ -299,7 +299,7 @@ function isSupportedImageFile(file: File): boolean {
 }
 
 export function PdfConverter() {
-  const [activeTab, setActiveTab] = useState<ConverterTab>("img-html-to-pdf");
+  const [activeTab, setActiveTab] = useState<ConverterTab>("office-convert");
 
   // -------------------------------------------------------------------------
   // Tab 1: Image / HTML -> PDF
@@ -930,6 +930,21 @@ export function PdfConverter() {
       <button
         type="button"
         role="tab"
+        aria-selected={activeTab === "office-convert"}
+        onClick={() => setActiveTab("office-convert")}
+        className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+          activeTab === "office-convert"
+            ? "bg-[#22C55E] font-semibold text-[#052E16]"
+            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+        }`}
+      >
+        <FileSpreadsheet className="h-3.5 w-3.5" />
+        <span>Office 互轉</span>
+      </button>
+
+      <button
+        type="button"
+        role="tab"
         aria-selected={activeTab === "img-html-to-pdf"}
         onClick={() => setActiveTab("img-html-to-pdf")}
         className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
@@ -955,21 +970,6 @@ export function PdfConverter() {
       >
         <Layers className="h-3.5 w-3.5" />
         <span>PDF 轉圖片</span>
-      </button>
-
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === "office-convert"}
-        onClick={() => setActiveTab("office-convert")}
-        className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-          activeTab === "office-convert"
-            ? "bg-[#22C55E] font-semibold text-[#052E16]"
-            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-        }`}
-      >
-        <FileSpreadsheet className="h-3.5 w-3.5" />
-        <span>Office 互轉</span>
       </button>
     </div>
   );

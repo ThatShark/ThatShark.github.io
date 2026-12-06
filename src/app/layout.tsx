@@ -26,20 +26,12 @@ export const metadata: Metadata = {
   title: "Shark Hub",
   description:
     "個人數位工作台與本地端工具庫，純前端本地執行的極簡工程師日常工具集。",
+  icons: {
+    icon: "/avatar.png",
+    shortcut: "/avatar.png",
+    apple: "/avatar.png",
+  },
 };
-
-const themeInitScript = `
-  (function() {
-    try {
-      var saved = localStorage.getItem('wb_theme');
-      if (saved === 'light') {
-        document.documentElement.classList.add('light');
-      } else {
-        document.documentElement.classList.remove('light');
-      }
-    } catch (e) {}
-  })();
-`;
 
 export default function RootLayout({
   children,
@@ -49,12 +41,8 @@ export default function RootLayout({
   return (
     <html
       lang="zh-Hant"
-      suppressHydrationWarning
       className={`${inter.variable} ${notoSansTC.variable} ${jetbrainsMono.variable}`}
     >
-      <head>
-        <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
-      </head>
       <body className="antialiased selection:bg-[#22C55E]/25 selection:text-[#22C55E]">
         {children}
       </body>

@@ -4,6 +4,7 @@ import {
   Eraser,
   FileCode2,
   FileDiff,
+  FileDown,
   FileOutput,
   FileStack,
   FileText,
@@ -27,6 +28,8 @@ export function ToolIcon({ name, className = "h-4 w-4" }: ToolIconProps) {
       return <FileOutput className={className} />;
     case "FileDiff":
       return <FileDiff className={className} />;
+    case "FileDown":
+      return <FileDown className={className} />;
     case "SlidersHorizontal":
       return <SlidersHorizontal className={className} />;
     case "Eraser":

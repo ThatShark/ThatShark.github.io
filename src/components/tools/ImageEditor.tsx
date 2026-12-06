@@ -1,18 +1,27 @@
 "use client";
+/* eslint-disable @next/next/no-img-element */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Columns2,
   Crop,
   Download,
+  Eraser,
+  Eye,
   FileImage,
   FlipHorizontal2,
   FlipVertical2,
   ImagePlus,
+  Loader2,
   Lock,
   Maximize2,
+  MoveHorizontal,
+  Palette,
+  Play,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   ScanText,
@@ -24,7 +33,11 @@ import {
 import { ToolShell } from "@/components/tools/ToolShell";
 
 type ExportFormat = "image/jpeg" | "image/png" | "image/webp";
-type ActiveTab = "compress" | "transform" | "crop" | "scan";
+type ActiveTab = "compress" | "transform" | "crop" | "scan" | "bg-remove";
+type BgProcessStatus = "IDLE" | "LOADING_MODEL" | "PROCESSING" | "DONE" | "ERROR";
+type BgModelVariant = "isnet_quint8" | "isnet_fp16" | "isnet";
+type BgViewMode = "compare" | "result";
+type BgPresetId = "checker" | "white" | "black" | "green" | "blue" | "red" | "custom";
 type AspectPreset = "free" | "1:1" | "16:9" | "4:3";
 type ScanMode = "grayscale" | "binary";
 type RotationAngle = 0 | 90 | 180 | 270;
@@ -40,6 +53,7 @@ type DragHandle =
   | "w";
 
 interface SourceImage {
+  file: File;
   element: HTMLImageElement;
   fileName: string;
   fileSize: number;
@@ -47,6 +61,14 @@ interface SourceImage {
   naturalWidth: number;
   naturalHeight: number;
   objectUrl: string;
+}
+
+interface BgResultMeta {
+  blob: Blob;
+  url: string;
+  size: number;
+  elapsedMs: number;
+  model: BgModelVariant;
 }
 
 interface CropRect {
@@ -110,6 +132,52 @@ const ASPECT_OPTIONS: {
 
 const MAX_PREVIEW_DIM = 1400;
 const MAX_OUTPUT_DIM = 8192;
+
+const BG_MODEL_OPTIONS: {
+  id: BgModelVariant;
+  label: string;
+  badge: string;
+  detail: string;
+}[] = [
+  {
+    id: "isnet_quint8",
+    label: "ISNET_QUINT8",
+    badge: "快速 · ~40MB",
+    detail: "8-bit 量化輕量模型，下載與推論最快",
+  },
+  {
+    id: "isnet_fp16",
+    label: "ISNET_FP16",
+    badge: "均衡 · ~80MB",
+    detail: "半精度平衡模型，細節與速度兼具（推薦）",
+  },
+  {
+    id: "isnet",
+    label: "ISNET_FULL",
+    badge: "高精準 · ~160MB",
+    detail: "完整精度模型，適合複雜髮絲與精細邊緣",
+  },
+];
+
+const BG_PRESETS: {
+  id: Exclude<BgPresetId, "custom">;
+  label: string;
+  hex?: string;
+}[] = [
+  { id: "checker", label: "透明" },
+  { id: "white", label: "純白", hex: "#FFFFFF" },
+  { id: "black", label: "純黑", hex: "#000000" },
+  { id: "green", label: "綠幕", hex: "#22C55E" },
+  { id: "blue", label: "藍幕", hex: "#3B82F6" },
+  { id: "red", label: "紅底", hex: "#EF4444" },
+];
+
+const CHECKERBOARD_DATA_URI = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2318181b'/%3E%3Crect width='8' height='8' fill='%2327272a'/%3E%3Crect x='8' y='8' width='8' height='8' fill='%2327272a'/%3E%3C/svg%3E")`;
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(2)} s`;
+}
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -434,6 +502,20 @@ export function ImageEditor() {
   // Document scan state
   const [scan, setScan] = useState<ScanConfig>(DEFAULT_SCAN_CONFIG);
 
+  // AI Background Removal state
+  const [bgModel, setBgModel] = useState<BgModelVariant>("isnet_fp16");
+  const [bgStatus, setBgStatus] = useState<BgProcessStatus>("IDLE");
+  const [bgProgress, setBgProgress] = useState<number>(0);
+  const [bgProgressKey, setBgProgressKey] = useState<string>("");
+  const [bgError, setBgError] = useState<string | null>(null);
+  const [bgResult, setBgResult] = useState<BgResultMeta | null>(null);
+  const [bgApplied, setBgApplied] = useState<boolean>(false);
+  const [bgViewMode, setBgViewMode] = useState<BgViewMode>("compare");
+  const [bgSliderPos, setBgSliderPos] = useState<number>(50);
+  const [isDraggingBgSlider, setIsDraggingBgSlider] = useState<boolean>(false);
+  const [bgPreset, setBgPreset] = useState<BgPresetId>("checker");
+  const [bgCustomColor, setBgCustomColor] = useState<string>("#18181B");
+
   // Compression & export state
   const [exportFormat, setExportFormat] = useState<ExportFormat>("image/jpeg");
   const [quality, setQuality] = useState<number>(85);
@@ -447,6 +529,10 @@ export function ImageEditor() {
   const cropOverlayRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
   const sourceUrlRef = useRef<string | null>(null);
+  const originalSourceRef = useRef<SourceImage | null>(null);
+  const bgStageRef = useRef<HTMLDivElement | null>(null);
+  const bgResultUrlRef = useRef<string | null>(null);
+  const bgRunIdRef = useRef<number>(0);
   const estimateJobIdRef = useRef<number>(0);
 
   // Dimensions after rotation (before crop)
@@ -475,14 +561,42 @@ export function ImageEditor() {
     []
   );
 
-  // Cleanup object URL on unmount
+  // Cleanup object URLs on unmount
   useEffect(() => {
     return () => {
+      bgRunIdRef.current += 1;
       if (sourceUrlRef.current) {
         URL.revokeObjectURL(sourceUrlRef.current);
         sourceUrlRef.current = null;
       }
+      if (
+        originalSourceRef.current &&
+        originalSourceRef.current.objectUrl !== sourceUrlRef.current
+      ) {
+        URL.revokeObjectURL(originalSourceRef.current.objectUrl);
+        originalSourceRef.current = null;
+      }
+      if (bgResultUrlRef.current) {
+        URL.revokeObjectURL(bgResultUrlRef.current);
+        bgResultUrlRef.current = null;
+      }
     };
+  }, []);
+
+  const clearBgRemovalState = useCallback(() => {
+    bgRunIdRef.current += 1;
+    if (bgResultUrlRef.current) {
+      URL.revokeObjectURL(bgResultUrlRef.current);
+      bgResultUrlRef.current = null;
+    }
+    setBgResult(null);
+    setBgStatus("IDLE");
+    setBgProgress(0);
+    setBgProgressKey("");
+    setBgError(null);
+    setBgApplied(false);
+    setBgSliderPos(50);
+    setBgViewMode("compare");
   }, []);
 
   const loadImageFile = useCallback(
@@ -495,12 +609,19 @@ export function ImageEditor() {
       const nextUrl = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => {
+        if (
+          originalSourceRef.current &&
+          originalSourceRef.current.objectUrl !== sourceUrlRef.current
+        ) {
+          URL.revokeObjectURL(originalSourceRef.current.objectUrl);
+        }
         if (sourceUrlRef.current) {
           URL.revokeObjectURL(sourceUrlRef.current);
         }
         sourceUrlRef.current = nextUrl;
 
         const nextSource: SourceImage = {
+          file,
           element: img,
           fileName: file.name || "pasted_image.png",
           fileSize: file.size,
@@ -510,6 +631,8 @@ export function ImageEditor() {
           objectUrl: nextUrl,
         };
 
+        originalSourceRef.current = nextSource;
+        clearBgRemovalState();
         setSource(nextSource);
         setRotation(0);
         setFlipH(false);
@@ -542,7 +665,7 @@ export function ImageEditor() {
       };
       img.src = nextUrl;
     },
-    [showNotice]
+    [showNotice, clearBgRemovalState]
   );
 
   // Global Ctrl+V / Cmd+V paste support
@@ -568,6 +691,22 @@ export function ImageEditor() {
 
   const handleResetAll = useCallback(() => {
     if (!source) return;
+    if (originalSourceRef.current && bgApplied) {
+      if (
+        sourceUrlRef.current &&
+        sourceUrlRef.current !== originalSourceRef.current.objectUrl
+      ) {
+        URL.revokeObjectURL(sourceUrlRef.current);
+      }
+      sourceUrlRef.current = originalSourceRef.current.objectUrl;
+      setSource(originalSourceRef.current);
+      setBgApplied(false);
+      setOutputWidth(originalSourceRef.current.naturalWidth);
+      setOutputHeight(originalSourceRef.current.naturalHeight);
+    } else {
+      setOutputWidth(source.naturalWidth);
+      setOutputHeight(source.naturalHeight);
+    }
     setRotation(0);
     setFlipH(false);
     setFlipV(false);
@@ -575,13 +714,230 @@ export function ImageEditor() {
     setDraftCrop(null);
     setIsCropMode(false);
     setAspectPreset("free");
-    setOutputWidth(source.naturalWidth);
-    setOutputHeight(source.naturalHeight);
     setLockAspect(true);
     setScan(DEFAULT_SCAN_CONFIG);
     setQuality(85);
     showNotice("info", "已重設所有編輯參數至原始圖片狀態。");
-  }, [source, showNotice]);
+  }, [source, bgApplied, showNotice]);
+
+  // AI Background Removal handlers
+  const runBgRemoval = useCallback(async () => {
+    const targetSource = originalSourceRef.current ?? source;
+    if (!targetSource) return;
+
+    const currentRunId = bgRunIdRef.current + 1;
+    bgRunIdRef.current = currentRunId;
+
+    if (bgResultUrlRef.current) {
+      URL.revokeObjectURL(bgResultUrlRef.current);
+      bgResultUrlRef.current = null;
+    }
+    setBgResult(null);
+    setBgError(null);
+    setBgStatus("LOADING_MODEL");
+    setBgProgress(2);
+    setBgProgressKey("init:runtime");
+    setIsCropMode(false);
+
+    const startTime = performance.now();
+
+    try {
+      const { removeBackground } = await import("@imgly/background-removal");
+      if (bgRunIdRef.current !== currentRunId) return;
+
+      const outputBlob = await removeBackground(targetSource.file, {
+        model: bgModel,
+        output: {
+          format: "image/png",
+          quality: 1,
+        },
+        progress: (key: string, current: number, total: number) => {
+          if (bgRunIdRef.current !== currentRunId) return;
+          const ratio =
+            total > 0 ? Math.min(1, Math.max(0, current / total)) : 0;
+          const isComputeStage =
+            key.startsWith("compute:") || key.includes("inference");
+
+          if (isComputeStage) {
+            setBgStatus("PROCESSING");
+            const pct = Math.round(70 + ratio * 28);
+            setBgProgress((prev) => Math.max(prev, pct));
+          } else {
+            setBgStatus("LOADING_MODEL");
+            const pct = Math.round(5 + ratio * 65);
+            setBgProgress((prev) => Math.max(prev, pct));
+          }
+          setBgProgressKey(key);
+        },
+      });
+
+      if (bgRunIdRef.current !== currentRunId) return;
+
+      const elapsedMs = performance.now() - startTime;
+      const outUrl = URL.createObjectURL(outputBlob);
+      if (bgResultUrlRef.current) {
+        URL.revokeObjectURL(bgResultUrlRef.current);
+      }
+      bgResultUrlRef.current = outUrl;
+
+      setBgResult({
+        blob: outputBlob,
+        url: outUrl,
+        size: outputBlob.size,
+        elapsedMs,
+        model: bgModel,
+      });
+      setBgProgress(100);
+      setBgProgressKey("complete:image/png");
+      setBgStatus("DONE");
+      setBgSliderPos(50);
+      setBgViewMode("compare");
+      showNotice(
+        "success",
+        `AI 去背完成（${formatBytes(outputBlob.size)}，耗時 ${formatDuration(elapsedMs)}），可預覽對比、直接下載或套用至畫布。`
+      );
+    } catch (err) {
+      if (bgRunIdRef.current !== currentRunId) return;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "模型載入或推論失敗，請確認網路連線（首次需下載模型）或改選輕量模型重試。";
+      setBgError(msg);
+      setBgStatus("ERROR");
+    }
+  }, [source, bgModel, showNotice]);
+
+  const handleApplyBgCutoutToCanvas = useCallback(() => {
+    if (!bgResult || !source) return;
+    const cutoutFile = new File(
+      [bgResult.blob],
+      `${stripImageExtension(source.fileName)}_nobg.png`,
+      { type: "image/png" }
+    );
+    const cutoutUrl = URL.createObjectURL(bgResult.blob);
+    const img = new Image();
+    img.onload = () => {
+      if (
+        sourceUrlRef.current &&
+        sourceUrlRef.current !== originalSourceRef.current?.objectUrl
+      ) {
+        URL.revokeObjectURL(sourceUrlRef.current);
+      }
+      sourceUrlRef.current = cutoutUrl;
+      setSource({
+        file: cutoutFile,
+        element: img,
+        fileName: cutoutFile.name,
+        fileSize: cutoutFile.size,
+        mimeType: "image/png",
+        naturalWidth: img.naturalWidth,
+        naturalHeight: img.naturalHeight,
+        objectUrl: cutoutUrl,
+      });
+      setBgApplied(true);
+      setExportFormat("image/png");
+      setActiveTab("compress");
+      showNotice("success", "已將透明去背結果套用至編輯畫布，可繼續裁切、縮放或匯出 PNG。");
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(cutoutUrl);
+      showNotice("error", "無法載入去背圖片至畫布。");
+    };
+    img.src = cutoutUrl;
+  }, [bgResult, source, showNotice]);
+
+  const handleRevertBgCutout = useCallback(() => {
+    const orig = originalSourceRef.current;
+    if (!orig || !bgApplied) return;
+    if (sourceUrlRef.current && sourceUrlRef.current !== orig.objectUrl) {
+      URL.revokeObjectURL(sourceUrlRef.current);
+    }
+    sourceUrlRef.current = orig.objectUrl;
+    setSource(orig);
+    setBgApplied(false);
+    showNotice("info", "已還原為去背前的原始圖片。");
+  }, [bgApplied, showNotice]);
+
+  const handleDownloadBgPng = useCallback(() => {
+    if (!bgResult || !source) return;
+    const anchor = document.createElement("a");
+    anchor.href = bgResult.url;
+    anchor.download = `${stripImageExtension(source.fileName)}_nobg.png`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  }, [bgResult, source]);
+
+  const updateBgSliderFromClientX = useCallback((clientX: number) => {
+    const el = bgStageRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const rawPct = ((clientX - rect.left) / rect.width) * 100;
+    const clamped = Math.min(100, Math.max(0, rawPct));
+    setBgSliderPos(Math.round(clamped * 10) / 10);
+  }, []);
+
+  const handleBgSliderPointerDown = (
+    event: React.PointerEvent<HTMLDivElement>
+  ) => {
+    if (bgViewMode !== "compare" || !bgResult) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setIsDraggingBgSlider(true);
+    updateBgSliderFromClientX(event.clientX);
+  };
+
+  const handleBgSliderPointerMove = (
+    event: React.PointerEvent<HTMLDivElement>
+  ) => {
+    if (!isDraggingBgSlider) return;
+    updateBgSliderFromClientX(event.clientX);
+  };
+
+  const handleBgSliderPointerUp = (
+    event: React.PointerEvent<HTMLDivElement>
+  ) => {
+    if (!isDraggingBgSlider) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    setIsDraggingBgSlider(false);
+  };
+
+  const handleBgSliderKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (bgViewMode !== "compare" || !bgResult) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setBgSliderPos((prev) => Math.max(0, Math.round(prev - 2)));
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setBgSliderPos((prev) => Math.min(100, Math.round(prev + 2)));
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setBgSliderPos(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setBgSliderPos(100);
+    }
+  };
+
+  const isBgBusy = bgStatus === "LOADING_MODEL" || bgStatus === "PROCESSING";
+  const showBgStage = activeTab === "bg-remove" && (Boolean(bgResult) || isBgBusy);
+
+  const bgBackdropStyle = useMemo(() => {
+    if (bgPreset === "checker") {
+      return {
+        backgroundImage: CHECKERBOARD_DATA_URI,
+        backgroundRepeat: "repeat",
+        backgroundSize: "16px 16px",
+      };
+    }
+    if (bgPreset === "custom") {
+      return { backgroundColor: bgCustomColor };
+    }
+    const found = BG_PRESETS.find((item) => item.id === bgPreset);
+    return { backgroundColor: found?.hex ?? "#18181B" };
+  }, [bgPreset, bgCustomColor]);
 
   // Transform actions (rotate / flip) also keep appliedCrop aligned
   const handleRotate = useCallback(
@@ -1051,6 +1407,7 @@ export function ImageEditor() {
     outputHeight,
     scan,
     exportFormat,
+    showBgStage,
   ]);
 
   // Debounced accurate output size estimation via canvas.toBlob
@@ -1264,7 +1621,7 @@ export function ImageEditor() {
     <ToolShell
       category="圖片"
       title="圖片編輯器"
-      description="本地端 HTML5 Canvas 圖片編輯工作台：支援品質壓縮、縮放旋轉翻轉、互動式裁剪與文檔掃描增強。"
+      description="本地端 HTML5 Canvas 圖片編輯工作台：支援品質壓縮、縮放旋轉翻轉、互動式裁剪、文檔掃描增強與 ONNX / WASM AI 去背。"
       headerRight={headerRight}
     >
       <input
@@ -1342,7 +1699,7 @@ export function ImageEditor() {
           </div>
 
           {/* Capability Strip */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
             {[
               {
                 code: "壓縮",
@@ -1363,6 +1720,11 @@ export function ImageEditor() {
                 code: "掃描增強",
                 title: "文檔掃描增強",
                 desc: "像素級去灰底白化、對比度提升、3×3 銳化與二值化",
+              },
+              {
+                code: "AI 去背",
+                title: "本地端 AI 去背",
+                desc: "ONNX / WASM 自動去背、前後對比與透明 PNG 匯出",
               },
             ].map((item) => (
               <div key={item.code} className="wb-card rounded-lg p-4">
@@ -1436,6 +1798,11 @@ export function ImageEditor() {
                   SCAN:{scan.mode.toUpperCase()}
                 </span>
               )}
+              {bgApplied && (
+                <span className="rounded border border-[#22C55E]/40 bg-[#22C55E]/10 px-2 py-0.5 text-[#22C55E]">
+                  AI_NOBG
+                </span>
+              )}
               <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-0.5 text-[var(--text-primary)]">
                 {isEstimating
                   ? "EST: ..."
@@ -1464,47 +1831,101 @@ export function ImageEditor() {
                 <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-secondary)]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
                   <span>
-                    {isCropMode
-                      ? "裁剪視窗 · 拖曳調整範圍"
-                      : "即時畫布預覽"}
+                    {showBgStage
+                      ? isBgBusy
+                        ? "AI 去背推論中..."
+                        : "AI 去背預覽 · 左右拖曳對比"
+                      : isCropMode
+                        ? "裁剪視窗 · 拖曳調整範圍"
+                        : "即時畫布預覽"}
                   </span>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (isCropMode) {
-                        setIsCropMode(false);
-                      } else {
-                        enterCropMode();
-                      }
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition-colors ${
-                      isCropMode
-                        ? "border-[#22C55E] bg-[#22C55E]/15 text-[#22C55E]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <Crop className="h-3 w-3" />
-                    <span>{isCropMode ? "退出裁剪模式" : "互動裁剪"}</span>
-                  </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {showBgStage && bgResult ? (
+                    <div className="flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-0.5 font-mono text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setBgViewMode("compare")}
+                        className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 transition-colors cursor-pointer ${
+                          bgViewMode === "compare"
+                            ? "bg-[var(--bg-elevated)] text-[#22C55E]"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <Columns2 className="h-3 w-3" />
+                        <span>對比模式</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBgViewMode("result")}
+                        className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 transition-colors cursor-pointer ${
+                          bgViewMode === "result"
+                            ? "bg-[var(--bg-elevated)] text-[#22C55E]"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <Eye className="h-3 w-3" />
+                        <span>僅看結果</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isCropMode) {
+                            setIsCropMode(false);
+                          } else {
+                            enterCropMode();
+                          }
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                          isCropMode
+                            ? "border-[#22C55E] bg-[#22C55E]/15 text-[#22C55E]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <Crop className="h-3 w-3" />
+                        <span>{isCropMode ? "退出裁剪模式" : "互動裁剪"}</span>
+                      </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setScan((prev) => ({ ...prev, enabled: !prev.enabled }));
-                      if (!scan.enabled) setActiveTab("scan");
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition-colors ${
-                      scan.enabled
-                        ? "border-[#22C55E] bg-[#22C55E]/15 text-[#22C55E]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <ScanText className="h-3 w-3" />
-                    <span>文檔掃描 {scan.enabled ? "ON" : "OFF"}</span>
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScan((prev) => ({
+                            ...prev,
+                            enabled: !prev.enabled,
+                          }));
+                          if (!scan.enabled) setActiveTab("scan");
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                          scan.enabled
+                            ? "border-[#22C55E] bg-[#22C55E]/15 text-[#22C55E]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <ScanText className="h-3 w-3" />
+                        <span>文檔掃描 {scan.enabled ? "ON" : "OFF"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsCropMode(false);
+                          setActiveTab("bg-remove");
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                          activeTab === "bg-remove" || bgApplied
+                            ? "border-[#22C55E] bg-[#22C55E]/15 text-[#22C55E]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <Eraser className="h-3 w-3" />
+                        <span>AI 去背</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1520,84 +1941,201 @@ export function ImageEditor() {
                   backgroundSize: "16px 16px",
                 }}
               >
-                <div className="relative inline-block max-w-full select-none leading-none">
-                  <canvas
-                    ref={previewCanvasRef}
-                    className="block max-h-[520px] max-w-full border border-[var(--border-subtle)] bg-[#111113]"
-                    style={{ width: "auto", height: "auto" }}
-                  />
-
-                  {/* Interactive Crop Overlay */}
-                  {isCropMode && cropBoxStyle && draftCrop && (
+                {showBgStage ? (
+                  bgResult ? (
                     <div
-                      ref={cropOverlayRef}
-                      onPointerMove={handleCropPointerMove}
-                      onPointerUp={handleCropPointerUp}
-                      onPointerCancel={handleCropPointerUp}
-                      className="absolute inset-0 overflow-hidden touch-none"
+                      ref={bgStageRef}
+                      onPointerDown={handleBgSliderPointerDown}
+                      onPointerMove={handleBgSliderPointerMove}
+                      onPointerUp={handleBgSliderPointerUp}
+                      onPointerCancel={handleBgSliderPointerUp}
+                      onKeyDown={handleBgSliderKeyDown}
+                      tabIndex={bgViewMode === "compare" ? 0 : -1}
+                      role={bgViewMode === "compare" ? "slider" : undefined}
+                      aria-label="原圖與去背結果對比拉桿"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(bgSliderPos)}
+                      className={`relative inline-block max-h-[520px] max-w-full overflow-hidden rounded border border-[var(--border-subtle)] select-none focus:outline-none focus:ring-1 focus:ring-[#22C55E] ${
+                        bgViewMode === "compare"
+                          ? "cursor-ew-resize touch-none"
+                          : ""
+                      }`}
+                      style={bgBackdropStyle}
                     >
-                      {/* Darkened outside region using huge box-shadow on crop box */}
-                      <div
-                        style={{
-                          ...cropBoxStyle,
-                          boxShadow: "0 0 0 9999px rgba(9, 9, 11, 0.72)",
-                        }}
-                        onPointerDown={(e) => handleCropPointerDown("move", e)}
-                        className="absolute cursor-move border border-[#22C55E]"
-                      >
-                        {/* Rule of thirds guides */}
-                        <div className="pointer-events-none absolute inset-0">
-                          <div className="absolute left-1/3 top-0 h-full w-px bg-[#22C55E]/35" />
-                          <div className="absolute left-2/3 top-0 h-full w-px bg-[#22C55E]/35" />
-                          <div className="absolute left-0 top-1/3 h-px w-full bg-[#22C55E]/35" />
-                          <div className="absolute left-0 top-2/3 h-px w-full bg-[#22C55E]/35" />
+                      <img
+                        src={bgResult.url}
+                        alt="AI 去背結果"
+                        draggable={false}
+                        className="block max-h-[520px] w-auto max-w-full object-contain"
+                      />
+
+                      {bgViewMode === "compare" && (
+                        <>
+                          <img
+                            src={
+                              (originalSourceRef.current ?? source).objectUrl
+                            }
+                            alt="原始圖片"
+                            draggable={false}
+                            className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                            style={{
+                              clipPath: `inset(0 ${100 - bgSliderPos}% 0 0)`,
+                            }}
+                          />
+                          <div
+                            className="pointer-events-none absolute inset-y-0 z-10 w-[2px] -translate-x-1/2 bg-[#22C55E]"
+                            style={{ left: `${bgSliderPos}%` }}
+                          >
+                            <div className="absolute top-1/2 left-1/2 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[#22C55E] bg-[#09090B] text-[#22C55E]">
+                              <MoveHorizontal className="h-4 w-4" />
+                            </div>
+                          </div>
+                          <span className="pointer-events-none absolute top-2.5 left-2.5 z-10 rounded border border-[var(--border-subtle)] bg-[#09090B]/85 px-2 py-0.5 font-mono text-[10px] tracking-wider text-[#FAFAFA]">
+                            [BEFORE]
+                          </span>
+                          <span className="pointer-events-none absolute top-2.5 right-2.5 z-10 rounded border border-[#22C55E]/50 bg-[#09090B]/85 px-2 py-0.5 font-mono text-[10px] tracking-wider text-[#22C55E]">
+                            [AFTER]
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="relative inline-block max-h-[520px] max-w-full overflow-hidden rounded border border-[var(--border-subtle)] bg-[#09090B]">
+                      <img
+                        src={(originalSourceRef.current ?? source).objectUrl}
+                        alt="處理中預覽"
+                        draggable={false}
+                        className="block max-h-[520px] w-auto max-w-full object-contain opacity-40"
+                      />
+                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#09090B]/60 p-4 text-center">
+                        <Loader2 className="h-7 w-7 animate-spin text-[#22C55E]" />
+                        <div className="mt-3 font-mono text-xs font-medium text-[#FAFAFA]">
+                          [{bgStatus}] {bgProgress}%
                         </div>
-
-                        {/* Live pixel badge inside crop box */}
-                        <div className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-[#09090B]/85 px-1.5 py-0.5 font-mono text-[10px] text-[#22C55E]">
-                          {draftCrop.width}×{draftCrop.height}
-                        </div>
-
-                        {/* Corner Handles */}
-                        <div
-                          onPointerDown={(e) => handleCropPointerDown("nw", e)}
-                          className="absolute -left-1.5 -top-1.5 h-3.5 w-3.5 cursor-nwse-resize border border-[#052E16] bg-[#22C55E]"
-                        />
-                        <div
-                          onPointerDown={(e) => handleCropPointerDown("ne", e)}
-                          className="absolute -right-1.5 -top-1.5 h-3.5 w-3.5 cursor-nesw-resize border border-[#052E16] bg-[#22C55E]"
-                        />
-                        <div
-                          onPointerDown={(e) => handleCropPointerDown("sw", e)}
-                          className="absolute -bottom-1.5 -left-1.5 h-3.5 w-3.5 cursor-nesw-resize border border-[#052E16] bg-[#22C55E]"
-                        />
-                        <div
-                          onPointerDown={(e) => handleCropPointerDown("se", e)}
-                          className="absolute -bottom-1.5 -right-1.5 h-3.5 w-3.5 cursor-nwse-resize border border-[#052E16] bg-[#22C55E]"
-                        />
-
-                        {/* Edge Handles */}
-                        <div
-                          onPointerDown={(e) => handleCropPointerDown("n", e)}
-                          className="absolute -top-1 left-1/2 h-2 w-6 -translate-x-1/2 cursor-ns-resize bg-[#22C55E]"
-                        />
-                        <div
-                          onPointerDown={(e) => handleCropPointerDown("s", e)}
-                          className="absolute -bottom-1 left-1/2 h-2 w-6 -translate-x-1/2 cursor-ns-resize bg-[#22C55E]"
-                        />
-                        <div
-                          onPointerDown={(e) => handleCropPointerDown("w", e)}
-                          className="absolute -left-1 top-1/2 h-6 w-2 -translate-y-1/2 cursor-ew-resize bg-[#22C55E]"
-                        />
-                        <div
-                          onPointerDown={(e) => handleCropPointerDown("e", e)}
-                          className="absolute -right-1 top-1/2 h-6 w-2 -translate-y-1/2 cursor-ew-resize bg-[#22C55E]"
-                        />
+                        {bgProgressKey && (
+                          <div className="mt-1 max-w-xs truncate font-mono text-[11px] text-[#A1A1AA]">
+                            {bgProgressKey}
+                          </div>
+                        )}
                       </div>
                     </div>
-                  )}
-                </div>
+                  )
+                ) : (
+                  <div className="relative inline-block max-w-full select-none leading-none">
+                    <canvas
+                      ref={previewCanvasRef}
+                      className="block max-h-[520px] max-w-full border border-[var(--border-subtle)]"
+                      style={{
+                        width: "auto",
+                        height: "auto",
+                        ...(bgApplied
+                          ? {
+                              backgroundImage: CHECKERBOARD_DATA_URI,
+                              backgroundRepeat: "repeat",
+                              backgroundSize: "16px 16px",
+                            }
+                          : { backgroundColor: "#111113" }),
+                      }}
+                    />
+
+                    {/* Interactive Crop Overlay */}
+                    {isCropMode && cropBoxStyle && draftCrop && (
+                      <div
+                        ref={cropOverlayRef}
+                        onPointerMove={handleCropPointerMove}
+                        onPointerUp={handleCropPointerUp}
+                        onPointerCancel={handleCropPointerUp}
+                        className="absolute inset-0 overflow-hidden touch-none"
+                      >
+                        {/* Darkened outside region using huge box-shadow on crop box */}
+                        <div
+                          style={{
+                            ...cropBoxStyle,
+                            boxShadow: "0 0 0 9999px rgba(9, 9, 11, 0.72)",
+                          }}
+                          onPointerDown={(e) => handleCropPointerDown("move", e)}
+                          className="absolute cursor-move border border-[#22C55E]"
+                        >
+                          {/* Rule of thirds guides */}
+                          <div className="pointer-events-none absolute inset-0">
+                            <div className="absolute left-1/3 top-0 h-full w-px bg-[#22C55E]/35" />
+                            <div className="absolute left-2/3 top-0 h-full w-px bg-[#22C55E]/35" />
+                            <div className="absolute left-0 top-1/3 h-px w-full bg-[#22C55E]/35" />
+                            <div className="absolute left-0 top-2/3 h-px w-full bg-[#22C55E]/35" />
+                          </div>
+
+                          {/* Live pixel badge inside crop box */}
+                          <div className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-[#09090B]/85 px-1.5 py-0.5 font-mono text-[10px] text-[#22C55E]">
+                            {draftCrop.width}×{draftCrop.height}
+                          </div>
+
+                          {/* Corner Handles */}
+                          <div
+                            onPointerDown={(e) => handleCropPointerDown("nw", e)}
+                            className="absolute -left-1.5 -top-1.5 h-3.5 w-3.5 cursor-nwse-resize border border-[#052E16] bg-[#22C55E]"
+                          />
+                          <div
+                            onPointerDown={(e) => handleCropPointerDown("ne", e)}
+                            className="absolute -right-1.5 -top-1.5 h-3.5 w-3.5 cursor-nesw-resize border border-[#052E16] bg-[#22C55E]"
+                          />
+                          <div
+                            onPointerDown={(e) => handleCropPointerDown("sw", e)}
+                            className="absolute -bottom-1.5 -left-1.5 h-3.5 w-3.5 cursor-nesw-resize border border-[#052E16] bg-[#22C55E]"
+                          />
+                          <div
+                            onPointerDown={(e) => handleCropPointerDown("se", e)}
+                            className="absolute -bottom-1.5 -right-1.5 h-3.5 w-3.5 cursor-nwse-resize border border-[#052E16] bg-[#22C55E]"
+                          />
+
+                          {/* Edge Handles */}
+                          <div
+                            onPointerDown={(e) => handleCropPointerDown("n", e)}
+                            className="absolute -top-1 left-1/2 h-2 w-6 -translate-x-1/2 cursor-ns-resize bg-[#22C55E]"
+                          />
+                          <div
+                            onPointerDown={(e) => handleCropPointerDown("s", e)}
+                            className="absolute -bottom-1 left-1/2 h-2 w-6 -translate-x-1/2 cursor-ns-resize bg-[#22C55E]"
+                          />
+                          <div
+                            onPointerDown={(e) => handleCropPointerDown("w", e)}
+                            className="absolute -left-1 top-1/2 h-6 w-2 -translate-y-1/2 cursor-ew-resize bg-[#22C55E]"
+                          />
+                          <div
+                            onPointerDown={(e) => handleCropPointerDown("e", e)}
+                            className="absolute -right-1 top-1/2 h-6 w-2 -translate-y-1/2 cursor-ew-resize bg-[#22C55E]"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {/* BG Compare Slider Precision Footer */}
+              {showBgStage && bgResult && bgViewMode === "compare" && (
+                <div className="flex items-center gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5">
+                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                    BEFORE
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={0.5}
+                    value={bgSliderPos}
+                    onChange={(e) => setBgSliderPos(Number(e.target.value))}
+                    aria-label="調整左右對比位置"
+                    className="h-1.5 flex-1 cursor-pointer appearance-none rounded-sm bg-[var(--border-subtle)] accent-[#22C55E]"
+                  />
+                  <span className="font-mono text-[11px] text-[#22C55E]">
+                    AFTER
+                  </span>
+                  <span className="w-12 text-right font-mono text-[11px] text-[var(--text-secondary)]">
+                    {Math.round(bgSliderPos)}%
+                  </span>
+                </div>
+              )}
 
               {/* Crop Action Footer (Visible when in Crop Mode) */}
               {isCropMode && draftCrop && (
@@ -1634,7 +2172,7 @@ export function ImageEditor() {
             <div className="flex flex-col gap-4 lg:col-span-4">
               <div className="wb-card flex flex-1 flex-col overflow-hidden rounded-lg">
                 {/* Control Tabs */}
-                <div className="grid grid-cols-4 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
+                <div className="grid grid-cols-5 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
                   {(
                     [
                       {
@@ -1642,9 +2180,10 @@ export function ImageEditor() {
                         label: "壓縮",
                         icon: SlidersHorizontal,
                       },
-                      { id: "transform", label: "縮放旋轉", icon: Maximize2 },
+                      { id: "transform", label: "縮放", icon: Maximize2 },
                       { id: "crop", label: "裁剪", icon: Crop },
-                      { id: "scan", label: "文檔掃描", icon: ScanText },
+                      { id: "scan", label: "掃描", icon: ScanText },
+                      { id: "bg-remove", label: "AI 去背", icon: Eraser },
                     ] as const
                   ).map((tab) => {
                     const Icon = tab.icon;
@@ -1653,8 +2192,11 @@ export function ImageEditor() {
                       <button
                         key={tab.id}
                         type="button"
-                        onClick={() => setActiveTab(tab.id)}
-                        className={`flex flex-col items-center justify-center gap-1 border-b-2 px-1 py-2.5 text-[11px] font-medium transition-colors ${
+                        onClick={() => {
+                          if (tab.id === "bg-remove") setIsCropMode(false);
+                          setActiveTab(tab.id);
+                        }}
+                        className={`flex flex-col items-center justify-center gap-1 border-b-2 px-1 py-2.5 text-[11px] font-medium transition-colors cursor-pointer ${
                           active
                             ? "border-[#22C55E] bg-[var(--bg-card)] text-[var(--text-primary)]"
                             : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
@@ -2280,6 +2822,218 @@ export function ImageEditor() {
                       >
                         重設掃描參數
                       </button>
+                    </div>
+                  )}
+
+                  {/* TAB 5: AI BACKGROUND REMOVAL */}
+                  {activeTab === "bg-remove" && (
+                    <div className="space-y-4">
+                      <div>
+                        <div className="mb-2 flex items-center justify-between font-mono text-[10px] tracking-wider text-[var(--text-muted)]">
+                          <span>// ONNX_MODEL</span>
+                          <span>LOCAL_WASM</span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {BG_MODEL_OPTIONS.map((opt) => {
+                            const selected = bgModel === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={isBgBusy}
+                                onClick={() => setBgModel(opt.id)}
+                                className={`w-full rounded-md border p-2 text-left transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+                                  selected
+                                    ? "border-[#22C55E] bg-[var(--bg-elevated)]"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--border-hover)]"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                                  <span
+                                    className={
+                                      selected
+                                        ? "font-semibold text-[#22C55E]"
+                                        : "text-[var(--text-primary)]"
+                                    }
+                                  >
+                                    {opt.label}
+                                  </span>
+                                  <span className="text-[10px] text-[var(--text-muted)]">
+                                    {opt.badge}
+                                  </span>
+                                </div>
+                                <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                                  {opt.detail}
+                                </p>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Run / Re-run Button */}
+                      <button
+                        type="button"
+                        disabled={isBgBusy}
+                        onClick={() => void runBgRemoval()}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-[#22C55E] px-4 py-2 font-mono text-xs font-semibold text-[#052E16] transition-colors hover:bg-[#16A34A] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                      >
+                        {isBgBusy ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>去背處理中 ({bgProgress}%)...</span>
+                          </>
+                        ) : bgResult ? (
+                          <>
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            <span>重新執行 AI 去背</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="h-3.5 w-3.5" />
+                            <span>開始本地 AI 去背</span>
+                          </>
+                        )}
+                      </button>
+
+                      {/* Progress Bar */}
+                      {(isBgBusy || bgStatus === "DONE") && (
+                        <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5">
+                          <div className="flex items-center justify-between font-mono text-[10px]">
+                            <span className="truncate text-[var(--text-secondary)]">
+                              [{bgStatus}] {bgProgressKey || "ready"}
+                            </span>
+                            <span className="shrink-0 font-semibold text-[#22C55E]">
+                              {bgProgress}%
+                            </span>
+                          </div>
+                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-sm bg-[var(--bg-elevated)]">
+                            <div
+                              className="h-full bg-[#22C55E] transition-[width] duration-200"
+                              style={{ width: `${bgProgress}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Error Alert */}
+                      {bgStatus === "ERROR" && bgError && (
+                        <div className="rounded-md border border-red-500/40 bg-red-500/10 p-2.5 text-xs text-red-300">
+                          <div className="font-mono text-[11px] font-semibold text-red-400">
+                            [ERROR] 去背失敗
+                          </div>
+                          <p className="mt-1 break-words text-[11px] leading-relaxed">
+                            {bgError}
+                          </p>
+                        </div>
+                      )}
+
+                      {/* Result Actions & Background Preview */}
+                      {bgResult && (
+                        <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3">
+                          <div className="flex items-center justify-between font-mono text-[11px]">
+                            <span className="text-[#22C55E]">
+                              去背完成 · {formatBytes(bgResult.size)}
+                            </span>
+                            <span className="text-[var(--text-muted)]">
+                              {formatDuration(bgResult.elapsedMs)}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-col gap-2">
+                            <button
+                              type="button"
+                              onClick={handleApplyBgCutoutToCanvas}
+                              className="inline-flex w-full items-center justify-center gap-1.5 rounded border border-[#22C55E] bg-[#22C55E]/15 py-2 font-mono text-xs font-medium text-[#22C55E] transition-colors hover:bg-[#22C55E]/25 cursor-pointer"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              <span>套用至畫布繼續編輯</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={handleDownloadBgPng}
+                              className="inline-flex w-full items-center justify-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] py-2 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-hover)] cursor-pointer"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>直接下載透明 PNG</span>
+                            </button>
+
+                            {bgApplied && (
+                              <button
+                                type="button"
+                                onClick={handleRevertBgCutout}
+                                className="inline-flex w-full items-center justify-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] py-1.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                <span>還原去背前原圖</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Background Preview Swatches */}
+                          <div>
+                            <div className="mb-1.5 flex items-center gap-1.5 font-mono text-[10px] tracking-wider text-[var(--text-muted)]">
+                              <Palette className="h-3 w-3 text-[#22C55E]" />
+                              <span>背景色預覽</span>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {BG_PRESETS.map((preset) => {
+                                const active = bgPreset === preset.id;
+                                return (
+                                  <button
+                                    key={preset.id}
+                                    type="button"
+                                    onClick={() => setBgPreset(preset.id)}
+                                    className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 font-mono text-[10px] transition-colors cursor-pointer ${
+                                      active
+                                        ? "border-[#22C55E] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                                        : "border-[var(--border-subtle)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:border-[var(--border-hover)]"
+                                    }`}
+                                  >
+                                    <span
+                                      className="h-3 w-3 rounded-xs border border-[var(--border-hover)]"
+                                      style={
+                                        preset.id === "checker"
+                                          ? {
+                                              backgroundImage:
+                                                CHECKERBOARD_DATA_URI,
+                                              backgroundSize: "8px 8px",
+                                            }
+                                          : { backgroundColor: preset.hex }
+                                      }
+                                    />
+                                    <span>{preset.label}</span>
+                                  </button>
+                                );
+                              })}
+                              <label
+                                className={`inline-flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 font-mono text-[10px] transition-colors ${
+                                  bgPreset === "custom"
+                                    ? "border-[#22C55E] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:border-[var(--border-hover)]"
+                                }`}
+                              >
+                                <input
+                                  type="color"
+                                  value={bgCustomColor}
+                                  onChange={(e) => {
+                                    setBgCustomColor(e.target.value);
+                                    setBgPreset("custom");
+                                  }}
+                                  className="h-3 w-3 cursor-pointer border-0 bg-transparent p-0"
+                                  aria-label="自訂背景顏色"
+                                />
+                                <span>自訂</span>
+                              </label>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      <p className="rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                        首次使用需從 CDN 下載 ONNX 模型至瀏覽器快取，後續可離線執行，圖片絕不上傳至伺服器。
+                      </p>
                     </div>
                   )}
                 </div>

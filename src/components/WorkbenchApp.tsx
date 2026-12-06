@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Menu, Search } from "lucide-react";
+import { Menu, PanelLeftOpen, Search } from "lucide-react";
 import {
   getToolById,
   isValidViewId,
@@ -14,9 +14,9 @@ import { BentoHome } from "@/components/BentoHome";
 import { ToolNavigationProvider } from "@/components/tools/ToolShell";
 import { PdfOrganizer } from "@/components/tools/PdfOrganizer";
 import { PdfConverter } from "@/components/tools/PdfConverter";
-import { PdfCompressCompare } from "@/components/tools/PdfCompressCompare";
+import { PdfCompress } from "@/components/tools/PdfCompress";
+import { PdfCompare } from "@/components/tools/PdfCompare";
 import { ImageEditor } from "@/components/tools/ImageEditor";
-import { BgRemover } from "@/components/tools/BgRemover";
 import { ImageConverter } from "@/components/tools/ImageConverter";
 import { AudioEditor } from "@/components/tools/AudioEditor";
 import { TextProcessorTool } from "@/components/tools/TextProcessorTool";
@@ -26,16 +26,16 @@ import { RandomGenerator } from "@/components/tools/RandomGenerator";
 import { Translator } from "@/components/tools/Translator";
 
 const STORAGE_KEY_VIEW = "wb_last_view";
-const STORAGE_KEY_THEME = "wb_theme";
+const STORAGE_KEY_SIDEBAR = "wb_sidebar_collapsed";
 
 export function WorkbenchApp() {
   const [activeView, setActiveView] = useState<ViewId>("home");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [hydrated, setHydrated] = useState(false);
 
-  // Restore last active view & theme from localStorage on mount
+  // Restore last active view & sidebar state from localStorage on mount
   useEffect(() => {
     try {
       const savedView = localStorage.getItem(STORAGE_KEY_VIEW);
@@ -43,13 +43,9 @@ export function WorkbenchApp() {
         setActiveView(savedView);
       }
 
-      const savedTheme = localStorage.getItem(STORAGE_KEY_THEME);
-      if (savedTheme === "light") {
-        setTheme("light");
-        document.documentElement.classList.add("light");
-      } else {
-        setTheme("dark");
-        document.documentElement.classList.remove("light");
+      const savedSidebar = localStorage.getItem(STORAGE_KEY_SIDEBAR);
+      if (savedSidebar === "1") {
+        setSidebarCollapsed(true);
       }
     } catch {
       // Ignore storage access errors
@@ -68,17 +64,12 @@ export function WorkbenchApp() {
     }
   }, []);
 
-  // Toggle dark/light theme
-  const handleToggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next = prev === "dark" ? "light" : "dark";
-      if (next === "light") {
-        document.documentElement.classList.add("light");
-      } else {
-        document.documentElement.classList.remove("light");
-      }
+  // Toggle desktop sidebar collapse
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
       try {
-        localStorage.setItem(STORAGE_KEY_THEME, next);
+        localStorage.setItem(STORAGE_KEY_SIDEBAR, next ? "1" : "0");
       } catch {
         // Ignore storage access errors
       }
@@ -108,12 +99,12 @@ export function WorkbenchApp() {
         return <PdfOrganizer />;
       case "pdf-convert":
         return <PdfConverter />;
-      case "pdf-compress-diff":
-        return <PdfCompressCompare />;
+      case "pdf-compress":
+        return <PdfCompress />;
+      case "pdf-compare":
+        return <PdfCompare />;
       case "image-editor":
         return <ImageEditor />;
-      case "image-bg-remove":
-        return <BgRemover />;
       case "image-convert":
         return <ImageConverter />;
       case "audio-editor":
@@ -137,14 +128,28 @@ export function WorkbenchApp() {
         activeView={activeView}
         onSelectView={handleSelectView}
         onOpenCommandPalette={() => setPaletteOpen(true)}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={handleToggleSidebar}
         mobileOpen={mobileOpen}
         onCloseMobile={() => setMobileOpen(false)}
       />
 
       {/* Right Main Pane */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Desktop Expand Sidebar Button (shown when collapsed) */}
+        {sidebarCollapsed && (
+          <button
+            type="button"
+            onClick={handleToggleSidebar}
+            aria-label="展開側邊欄"
+            title="展開側邊欄"
+            className="hidden md:inline-flex items-center gap-1.5 fixed top-4 left-4 z-30 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)]/90 px-2.5 py-1.5 text-xs text-[var(--text-secondary)] backdrop-blur-sm transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <PanelLeftOpen className="h-3.5 w-3.5" />
+            <span className="font-mono text-[11px]">側邊欄</span>
+          </button>
+        )}
+
         {/* Mobile Top Bar */}
         <header className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-card)] px-4 py-2.5 md:hidden">
           <div className="flex items-center gap-2.5">
@@ -177,8 +182,8 @@ export function WorkbenchApp() {
         {/* Scrollable Content Canvas */}
         <main
           className={`flex-1 overflow-y-auto px-4 py-6 sm:px-8 sm:py-8 transition-opacity duration-150 ${
-            hydrated ? "opacity-100" : "opacity-0"
-          }`}
+            sidebarCollapsed ? "md:pt-14" : ""
+          } ${hydrated ? "opacity-100" : "opacity-0"}`}
         >
           <ToolNavigationProvider onBack={() => handleSelectView("home")}>
             {renderMainView()}
