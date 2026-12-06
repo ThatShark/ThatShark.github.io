@@ -471,7 +471,7 @@ function CrossfadeCurveDiagram({ mode }: CrossfadeCurveDiagramProps) {
   return (
     <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5">
       <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] text-[var(--text-muted)]">
-        <span>GAIN_CURVE // {mode === "equal-power" ? "SIN/COS" : "LINEAR"}</span>
+        <span>增益曲線 · {mode === "equal-power" ? "等功率 Sin/Cos" : "線性"}</span>
         <div className="flex items-center gap-2.5">
           <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
             <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B]" />A OUT
@@ -785,7 +785,7 @@ export function AudioEditor() {
       ctx2d.font = '12px "JetBrains Mono", monospace';
       ctx2d.textAlign = "center";
       ctx2d.fillText(
-        "NO_AUDIO_BUFFER // 上傳音檔或點擊「產生測試音訊 (440Hz)」開始編輯",
+        "尚未載入音檔，請上傳音檔或點擊「產生測試音訊 (440Hz)」開始編輯",
         width / 2,
         centerY - 6
       );
@@ -1451,16 +1451,14 @@ export function AudioEditor() {
 
   return (
     <ToolShell
-      code="MOD_07"
-      category="AUDIO_TOOLS"
+      category="音頻"
       title="音頻剪輯台"
       description="純前端 Web Audio API 波形繪製、區間剪切、多檔合併、淡入淡出與頭尾等功率銜接，並支援 WAV 匯出。"
-      status="READY"
       headerRight={
         <div className="flex flex-wrap items-center gap-2">
           <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
             {activeBuffer
-              ? `${(activeBuffer.sampleRate / 1000).toFixed(1)}kHz // ${activeBuffer.numberOfChannels}CH // ${formatTime(activeBuffer.duration)}`
+              ? `${(activeBuffer.sampleRate / 1000).toFixed(1)}kHz · ${activeBuffer.numberOfChannels}CH · ${formatTime(activeBuffer.duration)}`
               : "NO_ACTIVE_TRACK"}
           </div>
           <button
@@ -1701,7 +1699,7 @@ export function AudioEditor() {
               <div className="flex items-center gap-2">
                 <FileAudio className="h-4 w-4 text-[#22C55E]" />
                 <h2 className="font-mono text-xs font-medium tracking-wider text-[var(--text-primary)]">
-                  CLIP_QUEUE // 音軌佇列
+                  音軌佇列
                 </h2>
               </div>
               <span className="font-mono text-[11px] text-[var(--text-muted)]">
@@ -1838,7 +1836,7 @@ export function AudioEditor() {
                 <div className="flex items-center gap-2">
                   <Volume2 className="h-4 w-4 text-[#22C55E]" />
                   <h2 className="font-mono text-xs font-medium tracking-wider text-[var(--text-primary)]">
-                    ENVELOPE // 淡入淡出
+                    淡入淡出
                   </h2>
                 </div>
 
@@ -1943,7 +1941,7 @@ export function AudioEditor() {
                 <div className="flex items-center gap-2">
                   <Combine className="h-4 w-4 text-[#22C55E]" />
                   <h2 className="font-mono text-xs font-medium tracking-wider text-[var(--text-primary)]">
-                    CROSSFADE_JOIN // 多檔合併與頭尾銜接
+                    多檔合併與頭尾銜接
                   </h2>
                 </div>
 
@@ -2046,7 +2044,7 @@ export function AudioEditor() {
                 <div className="flex items-center gap-2">
                   <Download className="h-4 w-4 text-[#22C55E]" />
                   <h2 className="font-mono text-xs font-medium tracking-wider text-[var(--text-primary)]">
-                    EXPORT_WAV // 16-BIT PCM RIFF 匯出
+                    WAV 匯出（16-bit PCM）
                   </h2>
                 </div>
                 <span className="font-mono text-[10px] text-[var(--text-muted)]">

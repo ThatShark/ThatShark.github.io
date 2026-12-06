@@ -1,8 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CornerDownLeft, Home, Search, X } from "lucide-react";
-import { TOOLS, type ViewId } from "@/config/workbench";
+import { CornerDownLeft, LayoutGrid, Search, X } from "lucide-react";
+import {
+  getCategoryLabel,
+  TOOLS,
+  type ToolIconName,
+  type ViewId,
+} from "@/config/workbench";
 import { ToolIcon } from "@/components/ToolIcon";
 
 interface CommandPaletteProps {
@@ -14,32 +19,26 @@ interface CommandPaletteProps {
 
 interface PaletteItem {
   id: ViewId;
-  code: string;
   name: string;
   description: string;
-  category: string;
-  status: "READY" | "STANDBY" | "HOME";
+  categoryLabel: string;
   keywords: string[];
-  iconName?: (typeof TOOLS)[number]["iconName"];
+  iconName?: ToolIconName;
 }
 
 const ALL_ITEMS: PaletteItem[] = [
   {
     id: "home",
-    code: "MOD_00",
-    name: "個人首頁（Bento Grid）",
-    description: "個人簡介、外部連結、精選專案與常用工具快速入口。",
-    category: "SYSTEM",
-    status: "HOME",
-    keywords: ["home", "bento", "profile", "首頁", "個人", "簡介"],
+    name: "所有工具（首頁）",
+    description: "瀏覽全部分類工具卡片牆。",
+    categoryLabel: "導覽",
+    keywords: ["home", "all", "tools", "首頁", "所有工具"],
   },
   ...TOOLS.map((t) => ({
     id: t.id as ViewId,
-    code: t.code,
     name: t.name,
     description: t.shortDesc,
-    category: t.category,
-    status: t.status,
+    categoryLabel: getCategoryLabel(t.category),
     keywords: t.keywords,
     iconName: t.iconName,
   })),
@@ -61,8 +60,7 @@ export function CommandPalette({
     return ALL_ITEMS.filter((item) => {
       return (
         item.name.toLowerCase().includes(q) ||
-        item.code.toLowerCase().includes(q) ||
-        item.category.toLowerCase().includes(q) ||
+        item.categoryLabel.toLowerCase().includes(q) ||
         item.description.toLowerCase().includes(q) ||
         item.keywords.some((kw) => kw.toLowerCase().includes(q))
       );
@@ -117,7 +115,7 @@ export function CommandPalette({
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="指令面板快速切換"
+      aria-label="快速搜尋工具"
     >
       <div
         className="w-full max-w-xl overflow-hidden rounded-lg border border-[var(--border-hover)] bg-[var(--bg-card)]"
@@ -132,14 +130,14 @@ export function CommandPalette({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="輸入工具名稱、分類或關鍵字（例如：文字、diff、pdf、圖片）..."
+            placeholder="輸入工具名稱、分類或關鍵字（例如：Markdown、diff、PDF、隨機）..."
             className="w-full bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
           <button
             type="button"
             onClick={onClose}
-            aria-label="關閉指令面板"
-            className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] text-[var(--text-muted)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            aria-label="關閉搜尋面板"
+            className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -148,8 +146,8 @@ export function CommandPalette({
         {/* Results */}
         <div className="max-h-[52vh] overflow-y-auto p-2">
           {filtered.length === 0 ? (
-            <div className="px-4 py-8 text-center font-mono text-xs text-[var(--text-muted)]">
-              [NO_MATCHING_MODULE // 找不到符合「{query}」的項目]
+            <div className="px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+              找不到符合「{query}」的工具
             </div>
           ) : (
             <ul className="space-y-1">
@@ -172,21 +170,18 @@ export function CommandPalette({
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-3">
-                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)]">
+                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
                           {item.iconName ? (
                             <ToolIcon
                               name={item.iconName}
                               className="h-3.5 w-3.5"
                             />
                           ) : (
-                            <Home className="h-3.5 w-3.5" />
+                            <LayoutGrid className="h-3.5 w-3.5" />
                           )}
                         </div>
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
-                            <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                              {item.code}
-                            </span>
                             <span className="truncate text-sm font-medium text-[var(--text-primary)]">
                               {item.name}
                             </span>
@@ -201,8 +196,8 @@ export function CommandPalette({
                       </div>
 
                       <div className="ml-3 flex shrink-0 items-center gap-2">
-                        <span className="hidden rounded border border-[var(--border-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] sm:inline-block">
-                          {item.category}
+                        <span className="hidden text-[11px] text-[var(--text-muted)] sm:inline-block">
+                          {item.categoryLabel}
                         </span>
                         {isSelected && (
                           <CornerDownLeft className="h-3.5 w-3.5 text-[#22C55E]" />
@@ -217,13 +212,13 @@ export function CommandPalette({
         </div>
 
         {/* Footer Hints */}
-        <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3.5 py-2 font-mono text-[10px] text-[var(--text-muted)]">
+        <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3.5 py-2 text-[11px] text-[var(--text-muted)]">
           <div className="flex items-center gap-3">
             <span>↑↓ 移動</span>
-            <span>ENTER 切換</span>
-            <span>ESC 關閉</span>
+            <span>Enter 切換</span>
+            <span>Esc 關閉</span>
           </div>
-          <span>TOTAL: {filtered.length}</span>
+          <span>{filtered.length} 項</span>
         </div>
       </div>
     </div>

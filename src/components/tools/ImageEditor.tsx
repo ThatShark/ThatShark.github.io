@@ -1262,11 +1262,9 @@ export function ImageEditor() {
 
   return (
     <ToolShell
-      code="MOD_04"
-      category="IMAGE_TOOLS"
+      category="圖片"
       title="圖片編輯器"
       description="本地端 HTML5 Canvas 圖片編輯工作台：支援品質壓縮、縮放旋轉翻轉、互動式裁剪與文檔掃描增強。"
-      status="READY"
       headerRight={headerRight}
     >
       <input
@@ -1335,7 +1333,7 @@ export function ImageEditor() {
               點擊選擇圖片、拖曳檔案至此，或按 Ctrl+V 貼上
             </h2>
             <p className="mt-1.5 font-mono text-xs text-[var(--text-muted)]">
-              SUPPORTS: PNG / JPG / WEBP / GIF / BMP // ZERO_UPLOAD_LOCAL_CANVAS
+              支援 PNG / JPG / WEBP / GIF / BMP · 本地端處理
             </p>
             <div className="mt-5 inline-flex items-center gap-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-1.5 font-mono text-xs text-[var(--text-primary)]">
               <Upload className="h-3.5 w-3.5 text-[#22C55E]" />
@@ -1347,22 +1345,22 @@ export function ImageEditor() {
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             {[
               {
-                code: "01 // COMPRESS",
+                code: "壓縮",
                 title: "即時品質壓縮",
                 desc: "JPG / PNG / WEBP 品質微調與即時檔案大小預估",
               },
               {
-                code: "02 // TRANSFORM",
+                code: "變形",
                 title: "縮放旋轉翻轉",
                 desc: "鎖定長寬比像素縮放、±90° 旋轉與雙軸鏡像翻轉",
               },
               {
-                code: "03 // CROP_BOX",
+                code: "裁剪",
                 title: "互動式裁剪框",
                 desc: "支援自由比例、1:1、16:9、4:3 與四角四邊拖曳",
               },
               {
-                code: "04 // DOC_SCAN",
+                code: "掃描增強",
                 title: "文檔掃描增強",
                 desc: "像素級去灰底白化、對比度提升、3×3 銳化與二值化",
               },
@@ -1467,8 +1465,8 @@ export function ImageEditor() {
                   <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
                   <span>
                     {isCropMode
-                      ? "CROP_VIEWPORT // DRAG_TO_ADJUST"
-                      : "CANVAS_PREVIEW // LIVE_RENDER"}
+                      ? "裁剪視窗 · 拖曳調整範圍"
+                      : "即時畫布預覽"}
                   </span>
                 </div>
 

@@ -97,7 +97,7 @@ const SAMPLE_HTML_TEMPLATE = `<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
-  <title>Shark Hub // 技術規格報告</title>
+  <title>Shark Hub — 技術規格報告</title>
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif;
@@ -140,7 +140,7 @@ const SAMPLE_HTML_TEMPLATE = `<!DOCTYPE html>
 </head>
 <body>
   <div class="header">
-    <div class="meta">SHARK_HUB // MOD_02 // HTML_PRINT_EXPORT</div>
+    <div class="meta">SHARK HUB · HTML 列印匯出</div>
     <h1>本地端文件輸出範例</h1>
   </div>
   <p>此文件透過瀏覽器原生列印管線產生，所有內容皆在本地端處理，無需上傳至遠端伺服器。</p>
@@ -986,11 +986,9 @@ export function PdfConverter() {
 
   return (
     <ToolShell
-      code="MOD_02"
-      category="PDF_TOOLS"
+      category="PDF"
       title="PDF 轉換中心"
       description="圖片與 HTML 轉存 PDF、PDF 轉高解析度圖片批次打包，以及預留 Office 互轉後端接口。"
-      status="READY"
       headerRight={tabSwitcher}
     >
       {/* =================================================================== */}
@@ -1001,7 +999,7 @@ export function PdfConverter() {
           {/* Sub-mode Bar */}
           <div className="wb-card flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-3">
             <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
-              <span>// SOURCE_MODE</span>
+              <span>來源模式</span>
               <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--text-secondary)]">
                 {createSubMode === "images" ? "IMG_TO_PDF" : "HTML_TO_PDF"}
               </span>
@@ -1077,7 +1075,7 @@ export function PdfConverter() {
                     拖曳多張圖片至此，或點擊選取檔案
                   </p>
                   <p className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
-                    ACCEPT: JPG / PNG / WEBP // 支援拖曳排序與批次合併
+                    支援 JPG / PNG / WEBP · 可拖曳排序與批次合併
                   </p>
                 </div>
 
@@ -1085,7 +1083,7 @@ export function PdfConverter() {
                 <div className="wb-card overflow-hidden rounded-lg">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-2.5">
                     <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
-                      <span>// IMAGE_QUEUE</span>
+                      <span>圖片佇列</span>
                       <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-1.5 py-0.5 text-[var(--text-primary)]">
                         {imageQueue.length} FILES
                       </span>
@@ -1107,7 +1105,7 @@ export function PdfConverter() {
 
                   {imageQueue.length === 0 ? (
                     <div className="px-4 py-12 text-center font-mono text-xs text-[var(--text-muted)]">
-                      [QUEUE_EMPTY // 尚未加入圖片，請從上方拖曳或選擇檔案]
+                      尚未加入圖片，請從上方拖曳或選擇檔案
                     </div>
                   ) : (
                     <ul className="divide-y divide-[var(--border-subtle)]">
@@ -1344,7 +1342,7 @@ export function PdfConverter() {
             <div className="wb-card overflow-hidden rounded-lg">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-2.5">
                 <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
-                  <span>// HTML_SOURCE_EDITOR</span>
+                  <span>HTML 原始碼編輯器</span>
                   <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-1.5 py-0.5 text-[var(--text-secondary)]">
                     @page margin: 16mm
                   </span>
@@ -1469,7 +1467,7 @@ export function PdfConverter() {
                       拖曳單一 PDF 檔案至此，或點擊選取
                     </p>
                     <p className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
-                      ENGINE: PDFJS_DIST_V6 // LOCAL_CANVAS_RENDERER
+                      PDF.js 本地端畫布渲染
                     </p>
                   </>
                 )}
@@ -1480,7 +1478,7 @@ export function PdfConverter() {
             <div className="lg:col-span-5">
               <div className="wb-card rounded-lg p-4 space-y-4">
                 <div className="flex items-center justify-between font-mono text-[11px] text-[var(--text-muted)]">
-                  <span>// RENDER_PARAMETERS</span>
+                  <span>渲染參數</span>
                   <span>
                     {renderScale}x / {outputFormat.toUpperCase()}
                   </span>
@@ -1719,7 +1717,7 @@ export function PdfConverter() {
           <div className="wb-card flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-3">
             <div className="flex items-center gap-2 font-mono text-xs text-[var(--text-muted)]">
               <ArrowLeftRight className="h-3.5 w-3.5 text-[#22C55E]" />
-              <span>// CONVERSION_DIRECTION</span>
+              <span>轉換方向</span>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1827,7 +1825,7 @@ export function PdfConverter() {
               <div className="wb-card overflow-hidden rounded-lg">
                 <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-2.5">
                   <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
-                    <span>// FILE_QUEUE</span>
+                    <span>檔案佇列</span>
                     <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] px-1.5 py-0.5 text-[var(--text-primary)]">
                       {officeQueue.length}
                     </span>
@@ -1848,7 +1846,7 @@ export function PdfConverter() {
 
                 {officeQueue.length === 0 ? (
                   <div className="px-4 py-10 text-center font-mono text-xs text-[var(--text-muted)]">
-                    [QUEUE_EMPTY // 尚未選擇任何檔案]
+                    尚未選擇任何檔案
                   </div>
                 ) : (
                   <ul className="divide-y divide-[var(--border-subtle)]">
@@ -1918,7 +1916,7 @@ export function PdfConverter() {
                   <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)] space-y-2.5">
                     <div className="flex items-center gap-1.5 text-[var(--text-primary)]">
                       <Terminal className="h-3.5 w-3.5 text-[#22C55E]" />
-                      <span>// LIBREOFFICE / GOTENBERG CONNECTOR</span>
+                      <span>LibreOffice / Gotenberg 連接設定</span>
                     </div>
                     <p className="text-[var(--text-secondary)]">
                       Office 文件排版引擎無法在純瀏覽器端無損執行。請於專案根目錄的{" "}
@@ -1942,7 +1940,7 @@ export function PdfConverter() {
                   </div>
                 ) : (
                   <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3 font-mono text-[11px] space-y-1">
-                    <div className="text-[var(--text-muted)]">// ENDPOINT</div>
+                    <div className="text-[var(--text-muted)]">端點位置</div>
                     <div className="break-all text-[#22C55E]">
                       POST {officeApiUrl.replace(/\/+$/, "")}/convert
                     </div>

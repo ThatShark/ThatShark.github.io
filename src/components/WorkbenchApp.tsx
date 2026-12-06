@@ -11,6 +11,7 @@ import {
 import { Sidebar } from "@/components/Sidebar";
 import { CommandPalette } from "@/components/CommandPalette";
 import { BentoHome } from "@/components/BentoHome";
+import { ToolNavigationProvider } from "@/components/tools/ToolShell";
 import { PdfOrganizer } from "@/components/tools/PdfOrganizer";
 import { PdfConverter } from "@/components/tools/PdfConverter";
 import { PdfCompressCompare } from "@/components/tools/PdfCompressCompare";
@@ -19,7 +20,9 @@ import { BgRemover } from "@/components/tools/BgRemover";
 import { ImageConverter } from "@/components/tools/ImageConverter";
 import { AudioEditor } from "@/components/tools/AudioEditor";
 import { TextProcessorTool } from "@/components/tools/TextProcessorTool";
+import { MarkdownEditor } from "@/components/tools/MarkdownEditor";
 import { TimerUtils } from "@/components/tools/TimerUtils";
+import { RandomGenerator } from "@/components/tools/RandomGenerator";
 import { Translator } from "@/components/tools/Translator";
 
 const STORAGE_KEY_VIEW = "wb_last_view";
@@ -100,12 +103,7 @@ export function WorkbenchApp() {
   const renderMainView = () => {
     switch (activeView) {
       case "home":
-        return (
-          <BentoHome
-            onSelectView={handleSelectView}
-            onOpenCommandPalette={() => setPaletteOpen(true)}
-          />
-        );
+        return <BentoHome onSelectView={handleSelectView} />;
       case "pdf-organize":
         return <PdfOrganizer />;
       case "pdf-convert":
@@ -122,8 +120,12 @@ export function WorkbenchApp() {
         return <AudioEditor />;
       case "text-processor":
         return <TextProcessorTool />;
-      case "timer-random":
+      case "markdown-editor":
+        return <MarkdownEditor />;
+      case "timer":
         return <TimerUtils />;
+      case "random-generator":
+        return <RandomGenerator />;
       case "quick-translate":
         return <Translator />;
     }
@@ -149,17 +151,14 @@ export function WorkbenchApp() {
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              aria-label="開啟工具選單"
+              aria-label="開啟側邊選單"
               className="flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
             >
               <Menu className="h-4 w-4" />
             </button>
             <div className="min-w-0">
-              <div className="truncate font-mono text-sm font-semibold text-[var(--text-primary)]">
-                {currentTool ? currentTool.name : `${PROFILE_CONFIG.name} ${PROFILE_CONFIG.version}`}
-              </div>
-              <div className="font-mono text-[10px] text-[var(--text-muted)]">
-                {currentTool ? currentTool.code : "SHARK_HUB // HOME"}
+              <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                {currentTool ? currentTool.name : PROFILE_CONFIG.name}
               </div>
             </div>
           </div>
@@ -167,7 +166,7 @@ export function WorkbenchApp() {
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            aria-label="開啟快速切換指令面板"
+            aria-label="開啟快速搜尋面板"
             className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]"
           >
             <Search className="h-3.5 w-3.5" />
@@ -181,7 +180,9 @@ export function WorkbenchApp() {
             hydrated ? "opacity-100" : "opacity-0"
           }`}
         >
-          {renderMainView()}
+          <ToolNavigationProvider onBack={() => handleSelectView("home")}>
+            {renderMainView()}
+          </ToolNavigationProvider>
         </main>
       </div>
 

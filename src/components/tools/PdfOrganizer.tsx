@@ -847,11 +847,9 @@ export function PdfOrganizer() {
 
   return (
     <ToolShell
-      code="MOD_01"
-      category="PDF_TOOLS"
+      category="PDF"
       title="PDF 整理與編輯"
       description="多檔拖曳合併、頁面預覽、拖曳排序、單頁旋轉、刪除與頁碼嵌入，全程於瀏覽器本地端處理。"
-      status="READY"
       headerRight={
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -934,7 +932,7 @@ export function PdfOrganizer() {
           >
             <div className="flex items-center justify-between gap-2 pb-3">
               <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
-                <span>// INPUT_QUEUE</span>
+                <span>檔案佇列</span>
                 <span className="text-[var(--border-hover)]">|</span>
                 <span>MULTI_PDF_MERGE</span>
               </div>
@@ -1129,7 +1127,7 @@ export function PdfOrganizer() {
               {/* Position */}
               <div>
                 <div className="mb-1.5 font-mono text-[10px] text-[var(--text-muted)]">
-                  POSITION // 位置
+                  位置
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   {POSITION_OPTIONS.map((opt) => (
@@ -1160,7 +1158,7 @@ export function PdfOrganizer() {
               {/* Format */}
               <div>
                 <div className="mb-1.5 font-mono text-[10px] text-[var(--text-muted)]">
-                  FORMAT // 格式
+                  格式
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   {FORMAT_OPTIONS.map((opt) => (
@@ -1188,7 +1186,7 @@ export function PdfOrganizer() {
               {/* Font Size */}
               <div>
                 <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] text-[var(--text-muted)]">
-                  <span>FONT_SIZE // 字體大小</span>
+                  <span>字體大小</span>
                   <span className="text-[var(--text-primary)]">
                     {pageNumberConfig.fontSize} pt
                   </span>
@@ -1222,7 +1220,7 @@ export function PdfOrganizer() {
                   htmlFor="pdf-start-number"
                   className="mb-1.5 block font-mono text-[10px] text-[var(--text-muted)]"
                 >
-                  START_NUMBER // 起始頁碼
+                  起始頁碼
                 </label>
                 <div className="flex items-center gap-2">
                   <input

@@ -1,6 +1,8 @@
 import {
   AudioWaveform,
+  Dices,
   Eraser,
+  FileCode2,
   FileDiff,
   FileOutput,
   FileStack,
@@ -10,10 +12,10 @@ import {
   SlidersHorizontal,
   Timer,
 } from "lucide-react";
-import type { ToolDefinition } from "@/config/workbench";
+import type { ToolIconName } from "@/config/workbench";
 
 interface ToolIconProps {
-  name: ToolDefinition["iconName"];
+  name: ToolIconName;
   className?: string;
 }
 
@@ -35,8 +37,12 @@ export function ToolIcon({ name, className = "h-4 w-4" }: ToolIconProps) {
       return <AudioWaveform className={className} />;
     case "FileText":
       return <FileText className={className} />;
+    case "FileCode2":
+      return <FileCode2 className={className} />;
     case "Timer":
       return <Timer className={className} />;
+    case "Dices":
+      return <Dices className={className} />;
     case "Languages":
       return <Languages className={className} />;
   }

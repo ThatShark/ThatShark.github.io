@@ -439,11 +439,9 @@ export function Translator() {
 
   return (
     <ToolShell
-      code="MOD_10"
-      category="TEXT_&_UTILS"
+      category="文字與工具"
       title="快速翻譯"
       description="極簡雙欄技術文件與多語系快速翻譯工作區，保留專有名詞與程式碼區塊格式（BYOK 純前端模式）。"
-      status="READY"
       headerRight={
         <div className="flex items-center gap-2 font-mono text-[11px]">
           {!hydrated ? (
@@ -458,7 +456,7 @@ export function Translator() {
               className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[var(--text-primary)] transition-colors hover:border-[var(--border-hover)]"
             >
               <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
-              <span>[BYOK // READY]</span>
+              <span>API 金鑰已就緒</span>
             </button>
           ) : (
             <button
@@ -487,7 +485,7 @@ export function Translator() {
                 <>
                   <span className="inline-flex items-center gap-1.5 rounded border border-[#22C55E]/30 bg-[#22C55E]/10 px-2 py-0.5 text-[11px] font-medium text-[#22C55E]">
                     <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />
-                    [GEMINI_API // BYOK]
+                    Gemini API (BYOK)
                   </span>
                   <span className="text-[11px] text-[var(--text-muted)]">
                     KEY: {maskApiKey(savedApiKey)}
@@ -753,7 +751,7 @@ export function Translator() {
             <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5">
               <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-secondary)]">
                 <Languages className="h-3.5 w-3.5 text-[#22C55E]" />
-                <span>SOURCE // {getLangDisplay(sourceLang)}</span>
+                <span>來源語言 · {getLangDisplay(sourceLang)}</span>
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -831,7 +829,7 @@ export function Translator() {
                           : "bg-[var(--text-muted)]"
                   }`}
                 />
-                <span>TARGET // {getLangDisplay(targetLang)}</span>
+                <span>目標語言 · {getLangDisplay(targetLang)}</span>
               </div>
 
               <button
@@ -890,7 +888,7 @@ export function Translator() {
                 ) : (
                   <div className="flex h-80 flex-col items-center justify-center gap-2 rounded-md border border-dashed border-[var(--border-subtle)] bg-[var(--bg-input)] p-6 text-center">
                     <div className="font-mono text-xs text-[var(--text-muted)]">
-                      [OUTPUT_BUFFER // EMPTY]
+                      尚未產生翻譯結果
                     </div>
                     <p className="max-w-xs text-xs text-[var(--text-muted)]">
                       譯文將顯示於此處，並保留原始 Markdown、程式碼區塊與技術專有名詞。

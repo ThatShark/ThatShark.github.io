@@ -72,19 +72,19 @@ const MODEL_OPTIONS: {
   {
     id: "isnet_quint8",
     label: "ISNET_QUINT8",
-    badge: "FAST // ~40MB",
+    badge: "快速 · ~40MB",
     detail: "8-bit 量化輕量模型，下載與推論最快",
   },
   {
     id: "isnet_fp16",
     label: "ISNET_FP16",
-    badge: "BALANCED // ~80MB",
+    badge: "均衡 · ~80MB",
     detail: "半精度平衡模型，細節與速度兼具（推薦）",
   },
   {
     id: "isnet",
     label: "ISNET_FULL",
-    badge: "PRECISION // ~160MB",
+    badge: "高精準 · ~160MB",
     detail: "完整精度模型，適合複雜髮絲與精細邊緣",
   },
 ];
@@ -554,11 +554,9 @@ export function BgRemover() {
 
   return (
     <ToolShell
-      code="MOD_05"
-      category="IMAGE_TOOLS"
+      category="圖片"
       title="AI 去背"
       description="100% 瀏覽器本地端 ONNX / WASM AI 背景移除工具，支援左右對比檢視、背景色預覽與透明 PNG 匯出。"
-      status="READY"
       headerRight={headerRight}
     >
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -590,7 +588,7 @@ export function BgRemover() {
               </div>
 
               <div className="mt-4 font-mono text-xs tracking-wider text-[#22C55E]">
-                &gt; DROP_IMAGE_HERE // CLICK_OR_PASTE
+                拖曳圖片至此，或點擊選取 / 貼上圖片
               </div>
 
               <h2 className="mt-2 text-base font-medium text-[var(--text-primary)]">
@@ -745,7 +743,7 @@ export function BgRemover() {
 
                     {viewMode === "result" && (
                       <span className="pointer-events-none absolute top-2.5 right-2.5 z-10 rounded border border-[#22C55E]/50 bg-[#09090B]/85 px-2 py-0.5 font-mono text-[10px] tracking-wider text-[#22C55E]">
-                        [AFTER // {activeBgHexLabel}]
+                        去背後 · {activeBgHexLabel}
                       </span>
                     )}
                   </div>
@@ -814,7 +812,7 @@ export function BgRemover() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-mono text-xs text-[var(--text-primary)]">
                   <Palette className="h-3.5 w-3.5 text-[#22C55E]" />
-                  <span>// BACKGROUND_PREVIEW</span>
+                  <span>背景預覽</span>
                 </div>
                 <span className="font-mono text-[11px] text-[var(--text-muted)]">
                   ACTIVE: {activeBgHexLabel}
@@ -883,7 +881,7 @@ export function BgRemover() {
             <div className="flex items-center justify-between font-mono text-xs text-[var(--text-primary)]">
               <span className="inline-flex items-center gap-1.5">
                 <Layers className="h-3.5 w-3.5 text-[#22C55E]" />
-                <span>// MODEL_CONFIG</span>
+                <span>模型設定</span>
               </span>
               <span className="text-[10px] text-[var(--text-muted)]">
                 ONNX_RUNTIME
@@ -967,7 +965,7 @@ export function BgRemover() {
 
             {/* First-use CDN Cache Notice */}
             <div className="mt-3 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              <span className="font-mono text-[#22C55E]">NOTE // </span>
+              <span className="font-medium text-[#22C55E]">說明：</span>
               首次使用需從 CDN 下載 ONNX 模型至瀏覽器快取，後續將直接離線執行。
             </div>
           </div>
@@ -977,7 +975,7 @@ export function BgRemover() {
             <div className="flex items-center justify-between gap-2">
               <div className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-primary)]">
                 <Terminal className="h-3.5 w-3.5 text-[#22C55E]" />
-                <span>// PIPELINE_STATUS</span>
+                <span>處理進度</span>
               </div>
               <span
                 className={`rounded border px-2 py-0.5 font-mono text-[10px] font-medium ${statusBadgeColor}`}
@@ -1074,7 +1072,7 @@ export function BgRemover() {
               <div className="mt-3 rounded border border-[#22C55E]/30 bg-[var(--bg-input)] p-3 font-mono text-[11px]">
                 <div className="flex items-center gap-1.5 text-[#22C55E]">
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>OUTPUT_READY // TRANSPARENT_PNG</span>
+                  <span>已完成 · 透明 PNG</span>
                 </div>
                 <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[var(--text-secondary)]">
                   <div>
@@ -1108,7 +1106,7 @@ export function BgRemover() {
             {/* Live Terminal Log Feed */}
             <div className="mt-3 rounded border border-[var(--border-subtle)] bg-[#09090B] p-2.5 font-mono text-[11px]">
               <div className="mb-1.5 flex items-center justify-between border-b border-[#27272A] pb-1 text-[10px] text-[#71717A]">
-                <span>STDOUT // LOCAL_LOG</span>
+                <span>執行紀錄</span>
                 <span>{logs.length} LINES</span>
               </div>
               <div className="max-h-36 space-y-1 overflow-y-auto leading-relaxed">

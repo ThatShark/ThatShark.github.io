@@ -806,11 +806,9 @@ export function PdfCompressCompare() {
 
   return (
     <ToolShell
-      code="MOD_03"
-      category="PDF_TOOLS"
+      category="PDF"
       title="PDF 壓縮與比較"
       description="純前端光柵重編碼 PDF 體積壓縮，以及雙文件同步翻頁與像素級差異高亮比對。"
-      status="READY"
       headerRight={tabSwitcher}
     >
       {activeTab === "compress" ? (
@@ -908,7 +906,7 @@ export function PdfCompressCompare() {
                         拖放 PDF 至此，或點擊選取檔案
                       </div>
                       <div className="font-mono text-[11px] text-[var(--text-muted)]">
-                        SINGLE_PDF // LOCAL_RASTER_REENCODE
+                        單一 PDF · 本地端重編碼壓縮
                       </div>
                     </div>
                   )}
@@ -921,7 +919,7 @@ export function PdfCompressCompare() {
               <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-2.5">
                 <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--text-muted)]">
                   <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span>// COMPRESSION_PARAMS</span>
+                  <span>壓縮參數</span>
                 </span>
                 <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                   MODE:{" "}
@@ -1196,7 +1194,7 @@ export function PdfCompressCompare() {
               [
                 {
                   side: "A" as const,
-                  tag: "DOCUMENT_A // 基準文件",
+                  tag: "文件 A · 基準文件",
                   doc: docA,
                   loading: loadingSide.A,
                   dragging: dragSide.A,
@@ -1204,7 +1202,7 @@ export function PdfCompressCompare() {
                 },
                 {
                   side: "B" as const,
-                  tag: "DOCUMENT_B // 比對文件",
+                  tag: "文件 B · 比對文件",
                   doc: docB,
                   loading: loadingSide.B,
                   dragging: dragSide.B,
@@ -1304,7 +1302,7 @@ export function PdfCompressCompare() {
                             點擊或拖放載入文件 {side}
                           </div>
                           <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                            PDF_ONLY // LOCAL_MEM
+                            僅限 PDF · 本地端處理
                           </div>
                         </div>
                       </div>
@@ -1481,9 +1479,8 @@ export function PdfCompressCompare() {
           {/* Comparison Viewport */}
           {!docA && !docB ? (
             <div className="wb-card rounded-lg px-6 py-14 text-center">
-              <div className="font-mono text-xs text-[var(--text-muted)]">
-                [WAITING_FOR_DOCUMENTS // 請在上方載入 DOCUMENT_A 與 DOCUMENT_B
-                以開始比對]
+              <div className="text-xs text-[var(--text-muted)]">
+                請在上方載入文件 A 與文件 B 以開始比對
               </div>
             </div>
           ) : viewMode === "side-by-side" ? (
@@ -1492,7 +1489,7 @@ export function PdfCompressCompare() {
               <div className="wb-card overflow-hidden rounded-lg">
                 <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-2 font-mono text-[11px]">
                   <span className="truncate text-[var(--text-secondary)]">
-                    DOC_A {docA ? `// ${docA.name}` : "// UNLOADED"}
+                    文件 A {docA ? `· ${docA.name}` : "· 尚未載入"}
                   </span>
                   <span className="shrink-0 text-[var(--text-muted)]">
                     {docA ? `P.${currentPage} / ${docA.numPages}` : "--"}
@@ -1505,7 +1502,7 @@ export function PdfCompressCompare() {
                     </div>
                   ) : !hasPageA ? (
                     <div className="my-auto rounded border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-4 py-3 font-mono text-xs text-[var(--text-muted)]">
-                      [NO_PAGE_IN_DOC] // 文件 A 僅有 {docA.numPages} 頁
+                      文件 A 僅有 {docA.numPages} 頁
                     </div>
                   ) : (
                     <canvas
@@ -1520,7 +1517,7 @@ export function PdfCompressCompare() {
               <div className="wb-card overflow-hidden rounded-lg">
                 <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-2 font-mono text-[11px]">
                   <span className="truncate text-[var(--text-secondary)]">
-                    DOC_B {docB ? `// ${docB.name}` : "// UNLOADED"}
+                    文件 B {docB ? `· ${docB.name}` : "· 尚未載入"}
                   </span>
                   <span className="shrink-0 text-[var(--text-muted)]">
                     {docB ? `P.${currentPage} / ${docB.numPages}` : "--"}
@@ -1533,7 +1530,7 @@ export function PdfCompressCompare() {
                     </div>
                   ) : !hasPageB ? (
                     <div className="my-auto rounded border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-4 py-3 font-mono text-xs text-[var(--text-muted)]">
-                      [NO_PAGE_IN_DOC] // 文件 B 僅有 {docB.numPages} 頁
+                      文件 B 僅有 {docB.numPages} 頁
                     </div>
                   ) : (
                     <canvas
@@ -1574,7 +1571,7 @@ export function PdfCompressCompare() {
               <div className="flex min-h-[460px] items-start justify-center overflow-auto bg-[var(--bg-input)] p-4">
                 {!docA || !docB ? (
                   <div className="my-auto font-mono text-xs text-[var(--text-muted)]">
-                    [NEED_BOTH_DOCUMENTS // 像素差異高亮模式需同時載入文件 A 與文件 B]
+                    像素差異高亮模式需同時載入文件 A 與文件 B
                   </div>
                 ) : (
                   <canvas

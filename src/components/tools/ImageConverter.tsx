@@ -100,7 +100,7 @@ const HTML_TEMPLATES: HtmlTemplate[] = [
       <span class="dot dot-amber"></span>
       <span class="dot dot-green"></span>
     </div>
-    <span class="term-title">shark-hub // deploy-check.sh</span>
+    <span class="term-title">shark-hub — deploy-check.sh</span>
     <span class="term-badge">EXIT 0</span>
   </div>
   <div class="term-body">
@@ -182,7 +182,7 @@ const HTML_TEMPLATES: HtmlTemplate[] = [
     html: `<div class="kpi-shell">
   <div class="kpi-header">
     <div>
-      <div class="kpi-eyebrow">SYS_TELEMETRY // Q4_SUMMARY</div>
+      <div class="kpi-eyebrow">SYS TELEMETRY · Q4 SUMMARY</div>
       <h2 class="kpi-title">Local Processing Engine</h2>
     </div>
     <div class="kpi-pill">ONLINE</div>
@@ -288,7 +288,7 @@ const HTML_TEMPLATES: HtmlTemplate[] = [
   <div class="dev-top">
     <div class="dev-avatar">SH</div>
     <div>
-      <div class="dev-name">SHARK_HUB // ENGINEER</div>
+      <div class="dev-name">SHARK HUB · ENGINEER</div>
       <div class="dev-role">Full-Stack Systems &amp; Browser Tooling</div>
     </div>
   </div>
@@ -988,7 +988,7 @@ export function ImageConverter() {
         }`}
       >
         <Layers className="h-3.5 w-3.5" />
-        <span>[MODE_A // FORMAT_CONVERT]</span>
+        <span>格式轉換</span>
       </button>
       <button
         type="button"
@@ -1002,18 +1002,16 @@ export function ImageConverter() {
         }`}
       >
         <Code2 className="h-3.5 w-3.5" />
-        <span>[MODE_B // HTML_TO_IMAGE]</span>
+        <span>HTML 轉圖片</span>
       </button>
     </div>
   );
 
   return (
     <ToolShell
-      code="MOD_06"
-      category="IMAGE_TOOLS"
+      category="圖片"
       title="圖片格式轉換"
       description="多格式批次圖片互轉（支援 HEIC / PSD / TIF / SVG / PNG / JPG / WEBP）與 HTML/CSS 程式碼高解析度渲染轉圖。"
-      status="READY"
       headerRight={modeSwitcher}
     >
       {activeMode === "convert" ? (
@@ -1110,7 +1108,7 @@ export function ImageConverter() {
               <div className="space-y-4">
                 <div className="flex items-center gap-2 font-mono text-xs text-[var(--text-muted)]">
                   <Sliders className="h-3.5 w-3.5 text-[#22C55E]" />
-                  <span>// OUTPUT_CONFIG</span>
+                  <span>輸出設定</span>
                 </div>
 
                 {/* Target Format */}
@@ -1614,7 +1612,7 @@ export function ImageConverter() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-mono text-xs text-[var(--text-muted)]">
                   <ImageIcon className="h-3.5 w-3.5 text-[#22C55E]" />
-                  <span>// LIVE_RENDER_PREVIEW</span>
+                  <span>即時渲染預覽</span>
                 </div>
                 <div className="font-mono text-[11px] text-[var(--text-secondary)]">
                   {canvasWidth}px · PAD {canvasPadding}px · {pixelRatio}x
