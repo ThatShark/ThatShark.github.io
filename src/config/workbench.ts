@@ -10,8 +10,7 @@ export type ViewId =
   | "text-processor"
   | "markdown-editor"
   | "timer"
-  | "random-generator"
-  | "quick-translate";
+  | "random-generator";
 
 export type ToolCategoryId = "pdf" | "image" | "audio" | "text-utils";
 
@@ -27,8 +26,7 @@ export type ToolIconName =
   | "FileText"
   | "FileCode2"
   | "Timer"
-  | "Dices"
-  | "Languages";
+  | "Dices";
 
 export interface ToolDefinition {
   id: Exclude<ViewId, "home">;
@@ -165,14 +163,6 @@ export const TOOLS: ToolDefinition[] = [
     category: "text-utils",
     keywords: ["random", "rng", "number", "dice", "crypto", "隨機", "亂數", "抽籤", "數字"],
     iconName: "Dices",
-  },
-  {
-    id: "quick-translate",
-    name: "快速翻譯",
-    shortDesc: "極簡雙欄技術文件與多語系快速翻譯工作區，保留專有名詞與程式碼區塊格式。",
-    category: "text-utils",
-    keywords: ["translate", "language", "i18n", "gemini", "翻譯", "語言"],
-    iconName: "Languages",
   },
 ];
 

@@ -23,7 +23,6 @@ import { TextProcessorTool } from "@/components/tools/TextProcessorTool";
 import { MarkdownEditor } from "@/components/tools/MarkdownEditor";
 import { TimerUtils } from "@/components/tools/TimerUtils";
 import { RandomGenerator } from "@/components/tools/RandomGenerator";
-import { Translator } from "@/components/tools/Translator";
 
 const STORAGE_KEY_VIEW = "wb_last_view";
 const STORAGE_KEY_SIDEBAR = "wb_sidebar_collapsed";
@@ -117,8 +116,6 @@ export function WorkbenchApp() {
         return <TimerUtils />;
       case "random-generator":
         return <RandomGenerator />;
-      case "quick-translate":
-        return <Translator />;
     }
   };
 

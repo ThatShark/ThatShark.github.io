@@ -9,7 +9,6 @@ import {
   FileStack,
   FileText,
   Image as ImageIcon,
-  Languages,
   SlidersHorizontal,
   Timer,
 } from "lucide-react";
@@ -46,7 +45,5 @@ export function ToolIcon({ name, className = "h-4 w-4" }: ToolIconProps) {
       return <Timer className={className} />;
     case "Dices":
       return <Dices className={className} />;
-    case "Languages":
-      return <Languages className={className} />;
   }
 }
