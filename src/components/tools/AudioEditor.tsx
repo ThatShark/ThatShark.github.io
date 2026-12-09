@@ -1,427 +1,251 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
-  AudioWaveform,
-  CheckCircle2,
-  Combine,
   Download,
   FastForward,
-  FileAudio,
+  Loader2,
+  Music,
   Pause,
   Play,
-  Repeat,
   Rewind,
-  RotateCcw,
-  Scissors,
   SkipForward,
-  SlidersHorizontal,
   Sparkles,
   Square,
-  Trash2,
-  Undo2,
   Upload,
   Volume2,
+  AudioWaveform,
   X,
-  AlertCircle,
 } from "lucide-react";
 import { ToolShell } from "@/components/tools/ToolShell";
 
-type CurveMode = "linear" | "equal-power";
+// ==========================================
+// 類型定義與常數
+// ==========================================
+type FadeCurveType = "equal-power" | "linear";
+type ToastType = "info" | "success" | "error";
 
-interface AudioClip {
-  id: string;
-  name: string;
-  buffer: AudioBuffer;
-  history: AudioBuffer[];
+interface ToastState {
+  message: string;
+  type: ToastType;
 }
 
-interface NoticeState {
-  type: "info" | "success" | "error";
-  message: string;
+interface ActiveVoice {
+  source: AudioBufferSourceNode;
+  gainNode: GainNode;
+  startCtxTime: number;
+  endCtxTime: number;
+  bufferOffset: number;
+  fadeOutStartCtx: number;
 }
 
 type WindowWithWebkitAudio = Window & {
   webkitAudioContext?: typeof AudioContext;
+  webkitOfflineAudioContext?: typeof OfflineAudioContext;
 };
 
-const MAX_UNDO_STEPS = 20;
+const SILENCE_THRESHOLD = 0.003; // 靜音振幅閾值 (約 -50dB)
+const LOOKAHEAD_SEC = 0.25; // 排程器提前預測秒數
+const SCHEDULER_INTERVAL_MS = 50;
+const CURVE_SAMPLES = 256;
 
-function createAudioContext(): AudioContext {
-  const win = window as WindowWithWebkitAudio;
-  const Ctx = window.AudioContext || win.webkitAudioContext;
-  if (!Ctx) {
-    throw new Error("此瀏覽器不支援 Web Audio API。");
-  }
-  return new Ctx();
+// 預先建立 256 點等功率曲線表
+const equalPowerFadeIn = new Float32Array(CURVE_SAMPLES);
+const equalPowerFadeOut = new Float32Array(CURVE_SAMPLES);
+for (let i = 0; i < CURVE_SAMPLES; i++) {
+  const x = i / (CURVE_SAMPLES - 1);
+  equalPowerFadeIn[i] = Math.sin(x * Math.PI * 0.5);
+  equalPowerFadeOut[i] = Math.cos(x * Math.PI * 0.5);
 }
 
-function formatTime(seconds: number): string {
-  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+// ==========================================
+// 純函式工具
+// ==========================================
+function formatTime(sec: number, showHundredths = false): string {
+  const safe = Number.isFinite(sec) && sec >= 0 ? sec : 0;
   const mins = Math.floor(safe / 60);
-  const secs = Math.floor(safe % 60);
-  const ms = Math.floor((safe - Math.floor(safe)) * 1000);
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  return `${(kb / 1024).toFixed(2)} MB`;
-}
-
-function estimateWavSize(buffer: AudioBuffer): number {
-  return 44 + buffer.length * buffer.numberOfChannels * 2;
-}
-
-function stripAudioExtension(filename: string): string {
-  return filename.replace(/\.(wav|mp3|ogg|m4a|flac|aac|webm|opus)$/i, "");
-}
-
-function clampSample(sample: number): number {
-  if (sample > 1) return 1;
-  if (sample < -1) return -1;
-  return sample;
-}
-
-function fadeInGain(t: number, curve: CurveMode): number {
-  const clamped = Math.max(0, Math.min(1, t));
-  return curve === "equal-power"
-    ? Math.sin(clamped * Math.PI * 0.5)
-    : clamped;
-}
-
-function fadeOutGain(t: number, curve: CurveMode): number {
-  const clamped = Math.max(0, Math.min(1, t));
-  return curve === "equal-power"
-    ? Math.cos(clamped * Math.PI * 0.5)
-    : 1 - clamped;
-}
-
-function synthesizeTestBuffer(ctx: AudioContext): AudioBuffer {
-  const sampleRate = ctx.sampleRate || 44100;
-  const durationSec = 4.0;
-  const length = Math.floor(sampleRate * durationSec);
-  const buffer = ctx.createBuffer(2, length, sampleRate);
-  const left = buffer.getChannelData(0);
-  const right = buffer.getChannelData(1);
-
-  // A4 (440Hz) harmonic arpeggio texture with smooth modulation for waveform inspection
-  const notes = [440, 554.37, 659.25, 880];
-
-  for (let i = 0; i < length; i++) {
-    const t = i / sampleRate;
-    const step = Math.floor(t / 1.0) % notes.length;
-    const localT = t % 1.0;
-    const freq = notes[step];
-
-    // Smooth per-beat envelope
-    const attack = Math.min(1, localT / 0.04);
-    const decay = Math.exp(-localT * 1.45);
-    const env = attack * (0.35 + 0.65 * decay);
-
-    // Fundamental + soft harmonics + subtle 440Hz drone
-    const lead =
-      Math.sin(2 * Math.PI * freq * t) * 0.48 +
-      Math.sin(2 * Math.PI * freq * 2 * t) * 0.14 +
-      Math.sin(2 * Math.PI * 440 * t) * 0.22;
-
-    const lfo = 0.5 + 0.5 * Math.sin(2 * Math.PI * 0.5 * t);
-    const panL = Math.cos(lfo * Math.PI * 0.25 + 0.2);
-    const panR = Math.sin(lfo * Math.PI * 0.25 + 0.55);
-
-    // Gentle edge de-click
-    const edgeIn = Math.min(1, t / 0.015);
-    const edgeOut = Math.min(1, (durationSec - t) / 0.015);
-    const master = env * edgeIn * edgeOut * 0.85;
-
-    left[i] = clampSample(lead * panL * master);
-    right[i] = clampSample(lead * panR * master);
+  const rem = safe % 60;
+  const mStr = String(mins).padStart(2, "0");
+  if (showHundredths) {
+    const sStr = rem.toFixed(2).padStart(5, "0");
+    return `${mStr}:${sStr}`;
   }
-
-  return buffer;
+  const sStr = rem.toFixed(1).padStart(4, "0");
+  return `${mStr}:${sStr}`;
 }
 
-function trimAudioBuffer(
-  ctx: AudioContext,
-  buffer: AudioBuffer,
-  startSec: number,
-  endSec: number
-): AudioBuffer {
-  const sr = buffer.sampleRate;
-  const startSample = Math.max(0, Math.min(buffer.length, Math.floor(startSec * sr)));
-  const endSample = Math.max(startSample, Math.min(buffer.length, Math.ceil(endSec * sr)));
-  const newLength = endSample - startSample;
-
-  if (newLength <= 0) {
-    throw new Error("選取區間長度必須大於 0。");
-  }
-
-  const out = ctx.createBuffer(buffer.numberOfChannels, newLength, sr);
-  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
-    const src = buffer.getChannelData(ch);
-    const dst = out.getChannelData(ch);
-    dst.set(src.subarray(startSample, endSample));
-  }
-  return out;
-}
-
-function cutAudioBuffer(
-  ctx: AudioContext,
-  buffer: AudioBuffer,
-  startSec: number,
-  endSec: number
-): AudioBuffer {
-  const sr = buffer.sampleRate;
-  const startSample = Math.max(0, Math.min(buffer.length, Math.floor(startSec * sr)));
-  const endSample = Math.max(startSample, Math.min(buffer.length, Math.ceil(endSec * sr)));
-  const removed = endSample - startSample;
-  const newLength = buffer.length - removed;
-
-  if (removed <= 0) {
-    throw new Error("請先選取要剪除的區間。");
-  }
-  if (newLength <= 0) {
-    throw new Error("無法剪除整段音訊，至少須保留部分音訊。");
-  }
-
-  const out = ctx.createBuffer(buffer.numberOfChannels, newLength, sr);
-  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
-    const src = buffer.getChannelData(ch);
-    const dst = out.getChannelData(ch);
-    if (startSample > 0) {
-      dst.set(src.subarray(0, startSample), 0);
-    }
-    if (endSample < buffer.length) {
-      dst.set(src.subarray(endSample), startSample);
-    }
-  }
-  return out;
-}
-
-function applyFadesToBuffer(
-  ctx: AudioContext,
-  buffer: AudioBuffer,
-  fadeInSec: number,
-  fadeOutSec: number,
-  curve: CurveMode
-): AudioBuffer {
-  const sr = buffer.sampleRate;
-  const len = buffer.length;
-  const fadeInSamples = Math.min(len, Math.max(0, Math.round(fadeInSec * sr)));
-  const fadeOutSamples = Math.min(len, Math.max(0, Math.round(fadeOutSec * sr)));
-
-  const out = ctx.createBuffer(buffer.numberOfChannels, len, sr);
-  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
-    const src = buffer.getChannelData(ch);
-    const dst = out.getChannelData(ch);
-    dst.set(src);
-
-    if (fadeInSamples > 0) {
-      for (let i = 0; i < fadeInSamples; i++) {
-        const t = i / fadeInSamples;
-        dst[i] *= fadeInGain(t, curve);
-      }
-    }
-
-    if (fadeOutSamples > 0) {
-      const startIdx = len - fadeOutSamples;
-      for (let i = 0; i < fadeOutSamples; i++) {
-        const t = i / fadeOutSamples;
-        dst[startIdx + i] *= fadeOutGain(t, curve);
-      }
-    }
-  }
-  return out;
-}
-
-async function resampleBuffer(
-  buffer: AudioBuffer,
-  targetSampleRate: number,
-  targetChannels: number
-): Promise<AudioBuffer> {
-  if (
-    buffer.sampleRate === targetSampleRate &&
-    buffer.numberOfChannels === targetChannels
-  ) {
-    return buffer;
-  }
-
-  const targetLength = Math.max(
-    1,
-    Math.round(buffer.duration * targetSampleRate)
-  );
-  const offline = new OfflineAudioContext(
-    targetChannels,
-    targetLength,
-    targetSampleRate
-  );
-  const source = offline.createBufferSource();
-  source.buffer = buffer;
-  source.connect(offline.destination);
-  source.start(0);
-  return offline.startRendering();
-}
-
-async function mergeAudioBuffers(
-  ctx: AudioContext,
-  buffers: AudioBuffer[],
-  overlapSec: number,
-  curve: CurveMode
-): Promise<AudioBuffer> {
-  if (buffers.length === 0) {
-    throw new Error("沒有可合併的音軌。");
-  }
-
-  const targetSampleRate = buffers[0].sampleRate;
-  const targetChannels = Math.max(
-    ...buffers.map((b) => b.numberOfChannels)
-  );
-
-  const normalized = await Promise.all(
-    buffers.map((b) => resampleBuffer(b, targetSampleRate, targetChannels))
-  );
-
-  const requestedOverlap = Math.max(0, Math.round(overlapSec * targetSampleRate));
-  const overlaps: number[] = [];
-
-  for (let i = 0; i < normalized.length - 1; i++) {
-    const maxAllowed = Math.floor(
-      Math.min(normalized[i].length, normalized[i + 1].length) / 2
-    );
-    overlaps.push(Math.min(requestedOverlap, maxAllowed));
-  }
-
-  const totalLength =
-    normalized.reduce((acc, b) => acc + b.length, 0) -
-    overlaps.reduce((acc, ov) => acc + ov, 0);
-
-  if (totalLength <= 0) {
-    throw new Error("合併後長度無效。");
-  }
-
-  const out = ctx.createBuffer(targetChannels, totalLength, targetSampleRate);
-
-  for (let ch = 0; ch < targetChannels; ch++) {
-    const dst = out.getChannelData(ch);
-    let cursor = 0;
-
-    for (let idx = 0; idx < normalized.length; idx++) {
-      const src = normalized[idx].getChannelData(ch);
-      const prevOverlap = idx > 0 ? overlaps[idx - 1] : 0;
-
-      if (prevOverlap > 0) {
-        const overlapStart = cursor - prevOverlap;
-        for (let i = 0; i < prevOverlap; i++) {
-          const t = i / prevOverlap;
-          const gOut = fadeOutGain(t, curve);
-          const gIn = fadeInGain(t, curve);
-          dst[overlapStart + i] = clampSample(
-            dst[overlapStart + i] * gOut + src[i] * gIn
-          );
-        }
-        dst.set(src.subarray(prevOverlap), cursor);
-        cursor += src.length - prevOverlap;
+function readWithFileReader(file: File): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
       } else {
-        dst.set(src, cursor);
-        cursor += src.length;
+        reject(new Error("FileReader 回傳非 ArrayBuffer 資料"));
       }
-    }
-  }
-
-  return out;
+    };
+    reader.onerror = () => reject(new Error("FileReader 讀取檔案失敗"));
+    reader.readAsArrayBuffer(file);
+  });
 }
 
-function applyHeadToTailSeam(
+function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+  if (typeof file.arrayBuffer === "function") {
+    return file.arrayBuffer().catch(() => readWithFileReader(file));
+  }
+  return readWithFileReader(file);
+}
+
+function decodeAudioDataSafe(
   ctx: AudioContext,
-  buffer: AudioBuffer,
-  overlapSec: number,
-  curve: CurveMode
-): AudioBuffer {
+  arrayBuffer: ArrayBuffer
+): Promise<AudioBuffer> {
+  return new Promise((resolve, reject) => {
+    const bufferCopy = arrayBuffer.slice(0);
+    let settled = false;
+    const onSuccess = (decoded: AudioBuffer) => {
+      if (!settled) {
+        settled = true;
+        resolve(decoded);
+      }
+    };
+    const onError = (err: unknown) => {
+      if (!settled) {
+        settled = true;
+        reject(err || new Error("音訊解碼失敗"));
+      }
+    };
+
+    try {
+      const maybePromise = ctx.decodeAudioData(bufferCopy, onSuccess, onError);
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(onSuccess, onError);
+      }
+    } catch (err) {
+      onError(err);
+    }
+  });
+}
+
+function detectSilenceBounds(buffer: AudioBuffer): {
+  startSec: number;
+  endSec: number;
+} {
   const sr = buffer.sampleRate;
   const len = buffer.length;
-  const maxAllowed = Math.floor(len / 2);
-  const ov = Math.min(Math.max(0, Math.round(overlapSec * sr)), maxAllowed);
-
-  if (ov <= 0) {
-    throw new Error("頭尾銜接重疊時間必須大於 0 秒。");
+  const numCh = buffer.numberOfChannels;
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < numCh; c++) {
+    channels.push(buffer.getChannelData(c));
   }
 
-  const newLen = len - ov;
-  if (newLen <= 0) {
-    throw new Error("音訊長度不足以進行此長度的頭尾銜接。");
-  }
-
-  const out = ctx.createBuffer(buffer.numberOfChannels, newLen, sr);
-  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
-    const src = buffer.getChannelData(ch);
-    const dst = out.getChannelData(ch);
-    const tailStart = len - ov;
-
-    for (let i = 0; i < ov; i++) {
-      const t = i / ov;
-      const gTailOut = fadeOutGain(t, curve);
-      const gHeadIn = fadeInGain(t, curve);
-      dst[i] = clampSample(src[tailStart + i] * gTailOut + src[i] * gHeadIn);
+  let startSample = 0;
+  for (let i = 0; i < len; i++) {
+    let peak = 0;
+    for (let c = 0; c < numCh; c++) {
+      const v = Math.abs(channels[c][i]);
+      if (v > peak) peak = v;
     }
-
-    if (newLen > ov) {
-      dst.set(src.subarray(ov, newLen), ov);
+    if (peak >= SILENCE_THRESHOLD) {
+      startSample = Math.max(0, i - Math.floor(sr * 0.005));
+      break;
     }
   }
 
-  return out;
-}
-
-function writeAscii(view: DataView, offset: number, str: string): void {
-  for (let i = 0; i < str.length; i++) {
-    view.setUint8(offset + i, str.charCodeAt(i));
+  let endSample = len - 1;
+  for (let i = len - 1; i >= startSample; i--) {
+    let peak = 0;
+    for (let c = 0; c < numCh; c++) {
+      const v = Math.abs(channels[c][i]);
+      if (v > peak) peak = v;
+    }
+    if (peak >= SILENCE_THRESHOLD) {
+      endSample = Math.min(len - 1, i + Math.floor(sr * 0.005));
+      break;
+    }
   }
+
+  const startSec = startSample / sr;
+  const endSec = endSample / sr;
+  if (endSec - startSec < 0.2) {
+    return { startSec: 0, endSec: buffer.duration };
+  }
+  return { startSec, endSec };
 }
 
-export function encodeWav(buffer: AudioBuffer): Blob {
+function computeWaveformPeaks(
+  buffer: AudioBuffer,
+  numBars = 700
+): Float32Array {
+  const numCh = buffer.numberOfChannels;
+  const len = buffer.length;
+  const blockSize = Math.max(1, Math.floor(len / numBars));
+  const peaks = new Float32Array(numBars);
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < numCh; c++) {
+    channels.push(buffer.getChannelData(c));
+  }
+
+  for (let i = 0; i < numBars; i++) {
+    const start = i * blockSize;
+    const end = Math.min(len, start + blockSize);
+    let maxVal = 0;
+    const step = Math.max(1, Math.floor((end - start) / 64));
+    for (let j = start; j < end; j += step) {
+      let sum = 0;
+      for (let c = 0; c < numCh; c++) {
+        sum += Math.abs(channels[c][j]);
+      }
+      const avg = sum / numCh;
+      if (avg > maxVal) maxVal = avg;
+    }
+    peaks[i] = maxVal;
+  }
+  return peaks;
+}
+
+export function encodeWav16Bit(buffer: AudioBuffer): Blob {
   const numChannels = buffer.numberOfChannels;
   const sampleRate = buffer.sampleRate;
-  const numFrames = buffer.length;
-  const bitsPerSample = 16;
-  const blockAlign = (numChannels * bitsPerSample) / 8;
-  const byteRate = sampleRate * blockAlign;
-  const dataSize = numFrames * blockAlign;
-
+  const length = buffer.length;
+  const bytesPerSample = 2; // 16-bit PCM
+  const blockAlign = numChannels * bytesPerSample;
+  const dataSize = length * blockAlign;
   const arrayBuffer = new ArrayBuffer(44 + dataSize);
   const view = new DataView(arrayBuffer);
 
-  writeAscii(view, 0, "RIFF");
+  const writeString = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  // 標準 44-byte RIFF/WAVE 標頭
+  writeString(0, "RIFF");
   view.setUint32(4, 36 + dataSize, true);
-  writeAscii(view, 8, "WAVE");
-  writeAscii(view, 12, "fmt ");
+  writeString(8, "WAVE");
+  writeString(12, "fmt ");
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true); // PCM
   view.setUint16(22, numChannels, true);
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, byteRate, true);
+  view.setUint32(28, sampleRate * blockAlign, true);
   view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bitsPerSample, true);
-  writeAscii(view, 36, "data");
+  view.setUint16(34, 16, true);
+  writeString(36, "data");
   view.setUint32(40, dataSize, true);
 
   const channels: Float32Array[] = [];
-  for (let ch = 0; ch < numChannels; ch++) {
-    channels.push(buffer.getChannelData(ch));
+  for (let c = 0; c < numChannels; c++) {
+    channels.push(buffer.getChannelData(c));
   }
 
   let offset = 44;
-  for (let i = 0; i < numFrames; i++) {
-    for (let ch = 0; ch < numChannels; ch++) {
-      const sample = clampSample(channels[ch][i]);
-      const int16 =
-        sample < 0
-          ? Math.round(sample * 0x8000)
-          : Math.round(sample * 0x7fff);
-      view.setInt16(offset, int16, true);
+  for (let i = 0; i < length; i++) {
+    for (let c = 0; c < numChannels; c++) {
+      const sample = Math.max(-1, Math.min(1, channels[c][i]));
+      const int16 = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+      view.setInt16(offset, Math.round(int16), true);
       offset += 2;
     }
   }
@@ -429,1637 +253,1633 @@ export function encodeWav(buffer: AudioBuffer): Blob {
   return new Blob([arrayBuffer], { type: "audio/wav" });
 }
 
+// ==========================================
+// 主元件：AudioEditor（無縫循環播放器 & WAV 離線烘焙）
+// ==========================================
 export function AudioEditor() {
-  const [clips, setClips] = useState<AudioClip[]>([]);
-  const [activeClipId, setActiveClipId] = useState<string | null>(null);
-  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
-  const [isDecoding, setIsDecoding] = useState(false);
-  const [isMerging, setIsMerging] = useState(false);
-  const [notice, setNotice] = useState<NoticeState | null>(null);
-
-  // Selection & Playhead state
-  const [selectionStart, setSelectionStart] = useState<number>(0);
-  const [selectionEnd, setSelectionEnd] = useState<number>(0);
-  const [playheadSec, setPlayheadSec] = useState<number>(0);
-  const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [loopEnabled, setLoopEnabled] = useState<boolean>(false);
-
-  // Fade controls
-  const [fadeInSec, setFadeInSec] = useState<number>(0.3);
-  const [fadeOutSec, setFadeOutSec] = useState<number>(0.3);
-  const [fadeCurve, setFadeCurve] = useState<CurveMode>("equal-power");
-
-  // Merge & Head-to-Tail Seam controls
-  const [crossfadeCurve, setCrossfadeCurve] = useState<CurveMode>("equal-power");
-  const [overlapSec, setOverlapSec] = useState<number>(0.5);
-
-  // WAV Export
-  const [exportFilename, setExportFilename] = useState<string>("edited_audio");
-
-  // Refs
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const canvasContainerRef = useRef<HTMLDivElement | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
-  const rafRef = useRef<number | null>(null);
-
-  // Playback tracking refs
-  const playbackRef = useRef<{
-    ctxStartTime: number;
-    offsetSec: number;
-    rangeStart: number;
-    rangeEnd: number;
-    loop: boolean;
-  }>({
-    ctxStartTime: 0,
-    offsetSec: 0,
-    rangeStart: 0,
-    rangeEnd: 0,
-    loop: false,
-  });
-
-  // Pointer drag selection ref
-  const dragRef = useRef<{
-    active: boolean;
-    anchorSec: number;
-    startClientX: number;
-    moved: boolean;
-  }>({
-    active: false,
-    anchorSec: 0,
-    startClientX: 0,
-    moved: false,
-  });
-
-  const [canvasWidth, setCanvasWidth] = useState<number>(800);
-
-  const activeClip = useMemo(
-    () => clips.find((c) => c.id === activeClipId) ?? null,
-    [clips, activeClipId]
+  // React UI 狀態
+  const [hasAudio, setHasAudio] = useState(false);
+  const [fileName, setFileName] = useState(
+    "將音訊檔案拖曳至視窗任意處，或點擊右側按鈕選擇檔案"
   );
+  const [fileStatus, setFileStatus] = useState(
+    "支援 MP3、WAV、OGG、M4A、FLAC、AAC、WebM 等瀏覽器可解碼格式"
+  );
+  const [isDecoding, setIsDecoding] = useState(false);
+  const [decodingStatusText, setDecodingStatusText] = useState(
+    "正在讀取與解碼音訊檔案..."
+  );
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [isGlobalDragging, setIsGlobalDragging] = useState(false);
+  const [isDropZoneHover, setIsDropZoneHover] = useState(false);
 
-  const activeBuffer = activeClip?.buffer ?? null;
-  const duration = activeBuffer?.duration ?? 0;
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [loopCount, setLoopCount] = useState(0);
+  const [volume, setVolume] = useState(0.85);
+  const [userCrossfadeSec, setUserCrossfadeSec] = useState(2.0);
+  const [fadeCurveType, setFadeCurveType] =
+    useState<FadeCurveType>("equal-power");
+  const [autoTrimEnabled, setAutoTrimEnabled] = useState(true);
+  const [isExporting, setIsExporting] = useState(false);
 
-  const ensureAudioContext = useCallback(async (): Promise<AudioContext> => {
+  // 音訊資訊快照（供 React 渲染用）
+  const [audioMeta, setAudioMeta] = useState<{
+    duration: number;
+    sampleRate: number;
+    numberOfChannels: number;
+    detectedStartSec: number;
+    detectedEndSec: number;
+  } | null>(null);
+
+  // DOM Refs
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const waveformContainerRef = useRef<HTMLDivElement | null>(null);
+  const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const currentTimeDisplayRef = useRef<HTMLSpanElement | null>(null);
+  const crossfadeIndicatorRef = useRef<HTMLSpanElement | null>(null);
+
+  // Web Audio 引擎可變 Refs（避免 60fps / 50ms 排程器觸發 React 重繪與閉包過期）
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const masterGainRef = useRef<GainNode | null>(null);
+  const audioBufferRef = useRef<AudioBuffer | null>(null);
+  const loadedFileBaseNameRef = useRef<string>("audio");
+  const waveformPeaksRef = useRef<Float32Array>(new Float32Array(0));
+
+  const detectedStartSecRef = useRef(0);
+  const detectedEndSecRef = useRef(0);
+  const autoTrimEnabledRef = useRef(true);
+  const userCrossfadeSecRef = useRef(2.0);
+  const fadeCurveTypeRef = useRef<FadeCurveType>("equal-power");
+  const volumeRef = useRef(0.85);
+
+  const isPlayingRef = useRef(false);
+  const pausedBufferOffsetRef = useRef(0);
+  const loopCountRef = useRef(0);
+  const activeVoicesRef = useRef<ActiveVoice[]>([]);
+  const nextLoopCtxTimeRef = useRef(0);
+  const schedulerTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const globalDragCounterRef = useRef(0);
+
+  // ==========================================
+  // 輔助計算（讀取最新 Ref）
+  // ==========================================
+  const getEffectiveStart = useCallback(() => {
+    if (!audioBufferRef.current) return 0;
+    return autoTrimEnabledRef.current ? detectedStartSecRef.current : 0;
+  }, []);
+
+  const getEffectiveEnd = useCallback(() => {
+    const buf = audioBufferRef.current;
+    if (!buf) return 0;
+    return autoTrimEnabledRef.current ? detectedEndSecRef.current : buf.duration;
+  }, []);
+
+  const getEffectiveDuration = useCallback(() => {
+    return Math.max(0.1, getEffectiveEnd() - getEffectiveStart());
+  }, [getEffectiveEnd, getEffectiveStart]);
+
+  const getMaxAllowedCrossfade = useCallback(() => {
+    if (!audioBufferRef.current) return 10;
+    return Math.min(10, Math.floor(getEffectiveDuration() * 0.4 * 10) / 10);
+  }, [getEffectiveDuration]);
+
+  const getClampedCrossfade = useCallback(() => {
+    return Math.max(
+      0,
+      Math.min(userCrossfadeSecRef.current, getMaxAllowedCrossfade())
+    );
+  }, [getMaxAllowedCrossfade]);
+
+  const showToast = useCallback((message: string, type: ToastType = "info") => {
+    setToast({ message, type });
+  }, []);
+
+  const updateCurrentTimeDom = useCallback((sec: number) => {
+    if (currentTimeDisplayRef.current) {
+      currentTimeDisplayRef.current.textContent = formatTime(sec);
+    }
+  }, []);
+
+  const updateCrossfadeBadgeDom = useCallback((active: boolean) => {
+    const el = crossfadeIndicatorRef.current;
+    if (!el) return;
+    if (active) {
+      el.classList.remove("hidden");
+      el.classList.add("inline-flex");
+    } else {
+      el.classList.add("hidden");
+      el.classList.remove("inline-flex");
+    }
+  }, []);
+
+  const ensureAudioContext = useCallback(() => {
     if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
-      audioCtxRef.current = createAudioContext();
+      const win = window as WindowWithWebkitAudio;
+      const AudioCtxClass = window.AudioContext || win.webkitAudioContext;
+      if (!AudioCtxClass) {
+        throw new Error(
+          "您的瀏覽器不支援 Web Audio API，請改用新版 Chrome、Edge、Firefox 或 Safari。"
+        );
+      }
+      const ctx = new AudioCtxClass();
+      const gain = ctx.createGain();
+      gain.gain.value = volumeRef.current;
+      gain.connect(ctx.destination);
+      audioCtxRef.current = ctx;
+      masterGainRef.current = gain;
     }
     if (audioCtxRef.current.state === "suspended") {
-      await audioCtxRef.current.resume();
+      audioCtxRef.current.resume().catch(() => {});
     }
     return audioCtxRef.current;
   }, []);
 
-  const stopPlaybackInternal = useCallback((resetPlayhead: boolean) => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    if (sourceNodeRef.current) {
-      sourceNodeRef.current.onended = null;
-      try {
-        sourceNodeRef.current.stop();
-      } catch {
-        // Ignore if already stopped
-      }
-      sourceNodeRef.current.disconnect();
-      sourceNodeRef.current = null;
-    }
-    setIsPlaying(false);
-    if (resetPlayhead) {
-      setPlayheadSec(0);
-    }
-  }, []);
-
-  // Cleanup AudioContext & RAF on unmount
-  useEffect(() => {
-    return () => {
-      stopPlaybackInternal(false);
-      if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
-        void audioCtxRef.current.close();
-      }
-    };
-  }, [stopPlaybackInternal]);
-
-  // Observe canvas container resize for crisp HiDPI rendering
-  useEffect(() => {
-    const container = canvasContainerRef.current;
-    if (!container) return;
-
-    const updateWidth = () => {
-      const rect = container.getBoundingClientRect();
-      if (rect.width > 0) {
-        setCanvasWidth(Math.floor(rect.width));
-      }
-    };
-    updateWidth();
-
-    const observer = new ResizeObserver(updateWidth);
-    observer.observe(container);
-    return () => observer.disconnect();
-  }, []);
-
-  // Sync export filename when active clip changes
-  useEffect(() => {
-    if (activeClip) {
-      setExportFilename(stripAudioExtension(activeClip.name) || "edited_audio");
-    }
-  }, [activeClip]);
-
-  // Precompute waveform peaks whenever activeBuffer or canvasWidth changes
-  const waveformPeaks = useMemo(() => {
-    if (!activeBuffer || canvasWidth <= 0) return null;
-    const cols = Math.max(1, canvasWidth);
-    const peaksMin = new Float32Array(cols);
-    const peaksMax = new Float32Array(cols);
-    const numCh = activeBuffer.numberOfChannels;
-    const channels: Float32Array[] = [];
-    for (let ch = 0; ch < numCh; ch++) {
-      channels.push(activeBuffer.getChannelData(ch));
-    }
-
-    const totalSamples = activeBuffer.length;
-    const samplesPerCol = totalSamples / cols;
-
-    for (let x = 0; x < cols; x++) {
-      const start = Math.floor(x * samplesPerCol);
-      const end = Math.min(totalSamples, Math.max(start + 1, Math.floor((x + 1) * samplesPerCol)));
-      const step = Math.max(1, Math.floor((end - start) / 64));
-      let minVal = 0;
-      let maxVal = 0;
-
-      for (let i = start; i < end; i += step) {
-        let mixed = 0;
-        for (let ch = 0; ch < numCh; ch++) {
-          mixed += channels[ch][i];
-        }
-        mixed /= numCh;
-        if (mixed < minVal) minVal = mixed;
-        if (mixed > maxVal) maxVal = mixed;
-      }
-
-      peaksMin[x] = minVal;
-      peaksMax[x] = maxVal;
-    }
-
-    return { peaksMin, peaksMax, cols };
-  }, [activeBuffer, canvasWidth]);
-
-  // Draw waveform canvas
-  useEffect(() => {
-    const canvas = canvasRef.current;
+  // ==========================================
+  // 互動式波形 Canvas 繪製
+  // ==========================================
+  const drawWaveform = useCallback(() => {
+    const canvas = waveformCanvasRef.current;
     if (!canvas) return;
-    const ctx2d = canvas.getContext("2d");
-    if (!ctx2d) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
 
+    const width = canvas.width;
+    const height = canvas.height;
     const dpr = window.devicePixelRatio || 1;
-    const height = 208;
-    const width = Math.max(1, canvasWidth);
 
-    if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
+    ctx.clearRect(0, 0, width, height);
+    const buffer = audioBufferRef.current;
+    const peaks = waveformPeaksRef.current;
+    if (!buffer || peaks.length === 0) return;
+
+    const dur = buffer.duration;
+    const effStart = getEffectiveStart();
+    const effEnd = getEffectiveEnd();
+    const cf = getClampedCrossfade();
+
+    const startX = (effStart / dur) * width;
+    const endX = (effEnd / dur) * width;
+    const cfWidth = (cf / dur) * width;
+
+    // 1. 繪製被略過的頭尾靜音遮罩
+    if (autoTrimEnabledRef.current) {
+      ctx.fillStyle = "rgba(63, 63, 70, 0.38)";
+      if (startX > 0) ctx.fillRect(0, 0, startX, height);
+      if (endX < width) ctx.fillRect(endX, 0, width - endX, height);
     }
 
-    ctx2d.save();
-    ctx2d.scale(dpr, dpr);
+    // 2. 繪製 Crossfade 重疊區間高亮
+    if (cf > 0.01) {
+      // 開頭淡入區（終端機綠）
+      const gradIn = ctx.createLinearGradient(startX, 0, startX + cfWidth, 0);
+      gradIn.addColorStop(0, "rgba(34, 197, 94, 0.24)");
+      gradIn.addColorStop(1, "rgba(34, 197, 94, 0.03)");
+      ctx.fillStyle = gradIn;
+      ctx.fillRect(startX, 0, cfWidth, height);
 
-    // Canvas background
-    ctx2d.fillStyle = "#0C0C0E";
-    ctx2d.fillRect(0, 0, width, height);
+      // 結尾淡出區（琥珀橘）
+      const gradOut = ctx.createLinearGradient(endX - cfWidth, 0, endX, 0);
+      gradOut.addColorStop(0, "rgba(245, 158, 11, 0.03)");
+      gradOut.addColorStop(1, "rgba(245, 158, 11, 0.26)");
+      ctx.fillStyle = gradOut;
+      ctx.fillRect(endX - cfWidth, 0, cfWidth, height);
+    }
 
-    const rulerHeight = 22;
-    const waveTop = rulerHeight;
-    const waveHeight = height - rulerHeight;
-    const centerY = waveTop + waveHeight / 2;
+    // 3. 繪製中線
+    const midY = height / 2;
+    ctx.strokeStyle = "rgba(161, 161, 170, 0.14)";
+    ctx.lineWidth = 1 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(0, midY);
+    ctx.lineTo(width, midY);
+    ctx.stroke();
 
-    // Top ruler background
-    ctx2d.fillStyle = "#111113";
-    ctx2d.fillRect(0, 0, width, rulerHeight);
-    ctx2d.strokeStyle = "#27272A";
-    ctx2d.lineWidth = 1;
-    ctx2d.beginPath();
-    ctx2d.moveTo(0, rulerHeight + 0.5);
-    ctx2d.lineTo(width, rulerHeight + 0.5);
-    ctx2d.stroke();
+    // 4. 繪製波形柱狀
+    const numBars = peaks.length;
+    const barW = width / numBars;
+    for (let i = 0; i < numBars; i++) {
+      const x = i * barW;
+      const t = (i / numBars) * dur;
+      const amp = peaks[i];
+      const barH = Math.max(2 * dpr, amp * height * 0.86);
 
-    // Horizontal center baseline
-    ctx2d.strokeStyle = "#27272A";
-    ctx2d.beginPath();
-    ctx2d.moveTo(0, Math.round(centerY) + 0.5);
-    ctx2d.lineTo(width, Math.round(centerY) + 0.5);
-    ctx2d.stroke();
+      if (autoTrimEnabledRef.current && (t < effStart || t > effEnd)) {
+        ctx.fillStyle = "rgba(113, 113, 122, 0.35)";
+      } else if (cf > 0.01 && t <= effStart + cf) {
+        ctx.fillStyle = "rgba(134, 239, 172, 0.9)";
+      } else if (cf > 0.01 && t >= effEnd - cf) {
+        ctx.fillStyle = "rgba(245, 158, 11, 0.85)";
+      } else {
+        ctx.fillStyle = "rgba(34, 197, 94, 0.72)";
+      }
 
-    if (!activeBuffer || !waveformPeaks || duration <= 0) {
-      ctx2d.fillStyle = "#71717A";
-      ctx2d.font = '12px "JetBrains Mono", monospace';
-      ctx2d.textAlign = "center";
-      ctx2d.fillText(
-        "尚未載入音檔，請上傳音檔或點擊「產生測試音訊 (440Hz)」開始編輯",
-        width / 2,
-        centerY - 6
+      ctx.fillRect(x, midY - barH / 2, Math.max(1, barW - 0.5 * dpr), barH);
+    }
+
+    // 5. 繪製播放頭（支援交叉銜接時的雙播放頭）
+    let isCrossfadingNow = false;
+    const audioCtx = audioCtxRef.current;
+    const voices = activeVoicesRef.current;
+
+    if (isPlayingRef.current && audioCtx && voices.length > 0) {
+      const now = audioCtx.currentTime;
+      const runningVoices = voices.filter(
+        (v) => now >= v.startCtxTime && now <= v.endCtxTime
       );
-      ctx2d.restore();
-      return;
+      isCrossfadingNow = runningVoices.length >= 2;
+
+      runningVoices.forEach((v, idx) => {
+        const posSec = v.bufferOffset + (now - v.startCtxTime);
+        const px = (posSec / dur) * width;
+        const isFadingOut = runningVoices.length >= 2 && idx === 0;
+
+        ctx.strokeStyle = isFadingOut ? "#F59E0B" : "#22C55E";
+        ctx.lineWidth = 2.5 * dpr;
+        ctx.beginPath();
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px, height);
+        ctx.stroke();
+      });
+    } else {
+      const px = (pausedBufferOffsetRef.current / dur) * width;
+      ctx.strokeStyle = "#22C55E";
+      ctx.lineWidth = 2 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, height);
+      ctx.stroke();
     }
 
-    // Time grid ticks
-    const targetTicks = Math.max(4, Math.min(12, Math.floor(width / 90)));
-    const rawStep = duration / targetTicks;
-    const niceSteps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
-    const tickStep = niceSteps.find((s) => s >= rawStep) ?? Math.ceil(rawStep);
-
-    ctx2d.font = '10px "JetBrains Mono", monospace';
-    ctx2d.textAlign = "left";
-
-    for (let t = 0; t <= duration + 0.0001; t += tickStep) {
-      const x = Math.round((t / duration) * width) + 0.5;
-      ctx2d.strokeStyle = "#1E1E22";
-      ctx2d.beginPath();
-      ctx2d.moveTo(x, waveTop);
-      ctx2d.lineTo(x, height);
-      ctx2d.stroke();
-
-      ctx2d.strokeStyle = "#3F3F46";
-      ctx2d.beginPath();
-      ctx2d.moveTo(x, rulerHeight - 5);
-      ctx2d.lineTo(x, rulerHeight);
-      ctx2d.stroke();
-
-      if (x < width - 48) {
-        ctx2d.fillStyle = "#71717A";
-        ctx2d.fillText(formatTime(t).slice(0, 7), x + 4, 14);
-      }
-    }
-
-    const hasSelection = selectionEnd > selectionStart + 0.001;
-    const selStartX = hasSelection ? (selectionStart / duration) * width : 0;
-    const selEndX = hasSelection ? (selectionEnd / duration) * width : width;
-
-    // Selection shaded region
-    if (hasSelection) {
-      ctx2d.fillStyle = "rgba(34, 197, 94, 0.13)";
-      ctx2d.fillRect(selStartX, waveTop, Math.max(1, selEndX - selStartX), waveHeight);
-    }
-
-    // Fade-In visual indicator
-    const clampedFadeIn = Math.min(duration, Math.max(0, fadeInSec));
-    if (clampedFadeIn > 0) {
-      const fadeInW = (clampedFadeIn / duration) * width;
-      ctx2d.fillStyle = "rgba(245, 158, 11, 0.09)";
-      ctx2d.beginPath();
-      ctx2d.moveTo(0, waveTop);
-      const segs = 24;
-      for (let i = 0; i <= segs; i++) {
-        const t = i / segs;
-        const g = fadeInGain(t, fadeCurve);
-        const px = t * fadeInW;
-        const py = waveTop + (1 - g) * (waveHeight * 0.5);
-        ctx2d.lineTo(px, py);
-      }
-      ctx2d.lineTo(fadeInW, waveTop);
-      ctx2d.closePath();
-      ctx2d.fill();
-
-      ctx2d.strokeStyle = "rgba(245, 158, 11, 0.65)";
-      ctx2d.lineWidth = 1.25;
-      ctx2d.beginPath();
-      for (let i = 0; i <= segs; i++) {
-        const t = i / segs;
-        const g = fadeInGain(t, fadeCurve);
-        const px = t * fadeInW;
-        const py = waveTop + (1 - g) * (waveHeight * 0.5);
-        if (i === 0) ctx2d.moveTo(px, py);
-        else ctx2d.lineTo(px, py);
-      }
-      ctx2d.stroke();
-    }
-
-    // Fade-Out visual indicator
-    const clampedFadeOut = Math.min(duration, Math.max(0, fadeOutSec));
-    if (clampedFadeOut > 0) {
-      const fadeOutW = (clampedFadeOut / duration) * width;
-      const startX = width - fadeOutW;
-      ctx2d.fillStyle = "rgba(245, 158, 11, 0.09)";
-      ctx2d.beginPath();
-      ctx2d.moveTo(startX, waveTop);
-      const segs = 24;
-      for (let i = 0; i <= segs; i++) {
-        const t = i / segs;
-        const g = fadeOutGain(t, fadeCurve);
-        const px = startX + t * fadeOutW;
-        const py = waveTop + (1 - g) * (waveHeight * 0.5);
-        ctx2d.lineTo(px, py);
-      }
-      ctx2d.lineTo(width, waveTop);
-      ctx2d.closePath();
-      ctx2d.fill();
-
-      ctx2d.strokeStyle = "rgba(245, 158, 11, 0.65)";
-      ctx2d.lineWidth = 1.25;
-      ctx2d.beginPath();
-      for (let i = 0; i <= segs; i++) {
-        const t = i / segs;
-        const g = fadeOutGain(t, fadeCurve);
-        const px = startX + t * fadeOutW;
-        const py = waveTop + (1 - g) * (waveHeight * 0.5);
-        if (i === 0) ctx2d.moveTo(px, py);
-        else ctx2d.lineTo(px, py);
-      }
-      ctx2d.stroke();
-    }
-
-    // Draw waveform bars
-    const ampScale = (waveHeight * 0.44);
-    const { peaksMin, peaksMax, cols } = waveformPeaks;
-
-    for (let x = 0; x < cols; x++) {
-      const yTop = centerY - peaksMax[x] * ampScale;
-      const yBot = centerY - peaksMin[x] * ampScale;
-      const barH = Math.max(1, yBot - yTop);
-
-      const inSelection = !hasSelection || (x >= selStartX && x <= selEndX);
-      ctx2d.fillStyle = inSelection ? "#22C55E" : "rgba(34, 197, 94, 0.34)";
-      ctx2d.fillRect(x, yTop, 1, barH);
-    }
-
-    // Selection boundary lines
-    if (hasSelection) {
-      ctx2d.strokeStyle = "#22C55E";
-      ctx2d.lineWidth = 1;
-      ctx2d.beginPath();
-      ctx2d.moveTo(Math.round(selStartX) + 0.5, waveTop);
-      ctx2d.lineTo(Math.round(selStartX) + 0.5, height);
-      ctx2d.moveTo(Math.round(selEndX) + 0.5, waveTop);
-      ctx2d.lineTo(Math.round(selEndX) + 0.5, height);
-      ctx2d.stroke();
-    }
-
-    // Playhead cursor
-    const playheadX = Math.max(0, Math.min(width, (playheadSec / duration) * width));
-    ctx2d.strokeStyle = "#FAFAFA";
-    ctx2d.lineWidth = 1.5;
-    ctx2d.beginPath();
-    ctx2d.moveTo(playheadX, 0);
-    ctx2d.lineTo(playheadX, height);
-    ctx2d.stroke();
-
-    // Playhead top marker
-    ctx2d.fillStyle = "#FAFAFA";
-    ctx2d.beginPath();
-    ctx2d.moveTo(playheadX - 4, 0);
-    ctx2d.lineTo(playheadX + 4, 0);
-    ctx2d.lineTo(playheadX, 7);
-    ctx2d.closePath();
-    ctx2d.fill();
-
-    ctx2d.restore();
+    updateCrossfadeBadgeDom(isCrossfadingNow);
   }, [
-    activeBuffer,
-    canvasWidth,
-    duration,
-    fadeCurve,
-    fadeInSec,
-    fadeOutSec,
-    playheadSec,
-    selectionEnd,
-    selectionStart,
-    waveformPeaks,
+    getClampedCrossfade,
+    getEffectiveEnd,
+    getEffectiveStart,
+    updateCrossfadeBadgeDom,
   ]);
 
+  const resizeCanvas = useCallback(() => {
+    const container = waveformContainerRef.current;
+    const canvas = waveformCanvasRef.current;
+    if (!container || !canvas) return;
+    const rect = container.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    drawWaveform();
+  }, [drawWaveform]);
+
+  // ==========================================
+  // 雙軌精準排程 Crossfade 播放引擎
+  // ==========================================
+  const clearAllVoices = useCallback(() => {
+    if (schedulerTimerRef.current !== null) {
+      clearInterval(schedulerTimerRef.current);
+      schedulerTimerRef.current = null;
+    }
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    activeVoicesRef.current.forEach((v) => {
+      try {
+        v.source.onended = null;
+        v.source.stop();
+        v.source.disconnect();
+        v.gainNode.disconnect();
+      } catch {
+        // ignore
+      }
+    });
+    activeVoicesRef.current = [];
+  }, []);
+
+  const getCurrentPrimaryBufferTime = useCallback(() => {
+    const audioCtx = audioCtxRef.current;
+    const voices = activeVoicesRef.current;
+    if (!isPlayingRef.current || !audioCtx || voices.length === 0) {
+      return pausedBufferOffsetRef.current;
+    }
+    const now = audioCtx.currentTime;
+    for (let i = voices.length - 1; i >= 0; i--) {
+      const v = voices[i];
+      if (now >= v.startCtxTime && now <= v.endCtxTime) {
+        return v.bufferOffset + (now - v.startCtxTime);
+      }
+    }
+    return pausedBufferOffsetRef.current;
+  }, []);
+
+  const scheduleVoice = useCallback(
+    (startCtxTime: number, bufferOffset: number, fadeInDur: number) => {
+      const audioCtx = audioCtxRef.current;
+      const masterGain = masterGainRef.current;
+      const audioBuffer = audioBufferRef.current;
+      if (!audioCtx || !masterGain || !audioBuffer) return null;
+
+      const effEnd = getEffectiveEnd();
+      const cf = getClampedCrossfade();
+      const playDuration = effEnd - bufferOffset;
+      if (playDuration <= 0.01) return null;
+
+      const source = audioCtx.createBufferSource();
+      source.buffer = audioBuffer;
+
+      const gainNode = audioCtx.createGain();
+      source.connect(gainNode);
+      gainNode.connect(masterGain);
+
+      // 1. 淡入包絡
+      if (fadeInDur > 0.005) {
+        gainNode.gain.setValueAtTime(0, startCtxTime);
+        if (fadeCurveTypeRef.current === "equal-power") {
+          gainNode.gain.setValueCurveAtTime(
+            equalPowerFadeIn,
+            startCtxTime,
+            fadeInDur
+          );
+        } else {
+          gainNode.gain.linearRampToValueAtTime(1, startCtxTime + fadeInDur);
+        }
+      } else {
+        gainNode.gain.setValueAtTime(1, startCtxTime);
+      }
+
+      // 2. 結尾淡出包絡
+      const actualFadeOut = Math.min(cf, Math.max(0, playDuration - fadeInDur));
+      const fadeOutStartCtx = startCtxTime + playDuration - actualFadeOut;
+      if (actualFadeOut > 0.005) {
+        gainNode.gain.setValueAtTime(1, fadeOutStartCtx);
+        if (fadeCurveTypeRef.current === "equal-power") {
+          gainNode.gain.setValueCurveAtTime(
+            equalPowerFadeOut,
+            fadeOutStartCtx,
+            actualFadeOut
+          );
+        } else {
+          gainNode.gain.linearRampToValueAtTime(0, startCtxTime + playDuration);
+        }
+      }
+
+      source.start(startCtxTime, bufferOffset, playDuration);
+
+      const voice: ActiveVoice = {
+        source,
+        gainNode,
+        startCtxTime,
+        endCtxTime: startCtxTime + playDuration,
+        bufferOffset,
+        fadeOutStartCtx,
+      };
+
+      source.onended = () => {
+        activeVoicesRef.current = activeVoicesRef.current.filter(
+          (v) => v !== voice
+        );
+      };
+
+      activeVoicesRef.current.push(voice);
+      return voice;
+    },
+    [getClampedCrossfade, getEffectiveEnd]
+  );
+
+  const schedulerTick = useCallback(() => {
+    const audioCtx = audioCtxRef.current;
+    if (!isPlayingRef.current || !audioBufferRef.current || !audioCtx) return;
+
+    const now = audioCtx.currentTime;
+    while (nextLoopCtxTimeRef.current < now + LOOKAHEAD_SEC) {
+      const effStart = getEffectiveStart();
+      const effEnd = getEffectiveEnd();
+      const cf = getClampedCrossfade();
+
+      scheduleVoice(nextLoopCtxTimeRef.current, effStart, cf);
+      loopCountRef.current += 1;
+      setLoopCount(loopCountRef.current);
+
+      const cycleLen = Math.max(0.05, effEnd - effStart - cf);
+      nextLoopCtxTimeRef.current += cycleLen;
+    }
+  }, [getClampedCrossfade, getEffectiveEnd, getEffectiveStart, scheduleVoice]);
+
+  const startAnimationLoop = useCallback(() => {
+    const frame = () => {
+      if (!isPlayingRef.current) return;
+      updateCurrentTimeDom(getCurrentPrimaryBufferTime());
+      drawWaveform();
+      rafIdRef.current = requestAnimationFrame(frame);
+    };
+    rafIdRef.current = requestAnimationFrame(frame);
+  }, [drawWaveform, getCurrentPrimaryBufferTime, updateCurrentTimeDom]);
+
   const startPlayback = useCallback(
-    async (rangeStart: number, rangeEnd: number, startOffset: number) => {
-      if (!activeBuffer) return;
+    (fromBufferOffset: number) => {
+      if (!audioBufferRef.current) return;
+      const ctx = ensureAudioContext();
+      clearAllVoices();
 
-      try {
-        const ctx = await ensureAudioContext();
-        stopPlaybackInternal(false);
+      const effStart = getEffectiveStart();
+      const effEnd = getEffectiveEnd();
+      const startOffset = Math.max(
+        effStart,
+        Math.min(fromBufferOffset, effEnd - 0.05)
+      );
 
-        const safeStart = Math.max(0, Math.min(activeBuffer.duration, rangeStart));
-        const safeEnd = Math.max(safeStart, Math.min(activeBuffer.duration, rangeEnd));
-        const span = safeEnd - safeStart;
-        if (span <= 0.001) return;
+      const now = ctx.currentTime + 0.02;
+      const cf = getClampedCrossfade();
 
-        let offset = startOffset;
-        if (offset < safeStart || offset >= safeEnd - 0.005) {
-          offset = safeStart;
-        }
+      scheduleVoice(now, startOffset, 0);
 
-        const source = ctx.createBufferSource();
-        source.buffer = activeBuffer;
-        source.connect(ctx.destination);
+      const remaining = effEnd - startOffset;
+      nextLoopCtxTimeRef.current = now + Math.max(0.05, remaining - cf);
 
-        if (loopEnabled) {
-          source.loop = true;
-          source.loopStart = safeStart;
-          source.loopEnd = safeEnd;
-          source.start(0, offset);
-        } else {
-          source.loop = false;
-          source.start(0, offset, safeEnd - offset);
-        }
+      isPlayingRef.current = true;
+      setIsPlaying(true);
 
-        sourceNodeRef.current = source;
-        playbackRef.current = {
-          ctxStartTime: ctx.currentTime,
-          offsetSec: offset,
-          rangeStart: safeStart,
-          rangeEnd: safeEnd,
-          loop: loopEnabled,
-        };
-        setPlayheadSec(offset);
-        setIsPlaying(true);
-
-        source.onended = () => {
-          if (sourceNodeRef.current === source) {
-            sourceNodeRef.current = null;
-            if (rafRef.current !== null) {
-              cancelAnimationFrame(rafRef.current);
-              rafRef.current = null;
-            }
-            setIsPlaying(false);
-            setPlayheadSec(safeStart);
-          }
-        };
-
-        const tick = () => {
-          const currentCtx = audioCtxRef.current;
-          if (!currentCtx || sourceNodeRef.current !== source) return;
-          const p = playbackRef.current;
-          const elapsed = currentCtx.currentTime - p.ctxStartTime;
-          const segLen = p.rangeEnd - p.rangeStart;
-
-          if (p.loop && segLen > 0) {
-            const rel = ((p.offsetSec - p.rangeStart) + elapsed) % segLen;
-            setPlayheadSec(p.rangeStart + rel);
-          } else {
-            const cur = Math.min(p.rangeEnd, p.offsetSec + elapsed);
-            setPlayheadSec(cur);
-          }
-
-          rafRef.current = requestAnimationFrame(tick);
-        };
-        rafRef.current = requestAnimationFrame(tick);
-      } catch (err) {
-        setNotice({
-          type: "error",
-          message: err instanceof Error ? err.message : "無法啟動音訊播放。",
-        });
-      }
+      schedulerTimerRef.current = setInterval(
+        schedulerTick,
+        SCHEDULER_INTERVAL_MS
+      );
+      startAnimationLoop();
     },
-    [activeBuffer, ensureAudioContext, loopEnabled, stopPlaybackInternal]
+    [
+      clearAllVoices,
+      ensureAudioContext,
+      getClampedCrossfade,
+      getEffectiveEnd,
+      getEffectiveStart,
+      scheduleVoice,
+      schedulerTick,
+      startAnimationLoop,
+    ]
   );
 
-  const handlePlayToggle = useCallback(() => {
-    if (!activeBuffer) return;
-    if (isPlaying) {
-      stopPlaybackInternal(false);
-      return;
-    }
-    void startPlayback(0, activeBuffer.duration, playheadSec);
-  }, [activeBuffer, isPlaying, playheadSec, startPlayback, stopPlaybackInternal]);
+  const pausePlayback = useCallback(() => {
+    if (!isPlayingRef.current || !audioCtxRef.current) return;
+    pausedBufferOffsetRef.current = getCurrentPrimaryBufferTime();
+    clearAllVoices();
+    isPlayingRef.current = false;
+    setIsPlaying(false);
+    updateCurrentTimeDom(pausedBufferOffsetRef.current);
+    drawWaveform();
+  }, [
+    clearAllVoices,
+    drawWaveform,
+    getCurrentPrimaryBufferTime,
+    updateCurrentTimeDom,
+  ]);
 
-  const handlePlaySelection = useCallback(() => {
-    if (!activeBuffer) return;
-    const hasSelection = selectionEnd > selectionStart + 0.005;
-    const start = hasSelection ? selectionStart : 0;
-    const end = hasSelection ? selectionEnd : activeBuffer.duration;
-    void startPlayback(start, end, start);
-  }, [activeBuffer, selectionEnd, selectionStart, startPlayback]);
-
-  const handleStop = useCallback(() => {
-    stopPlaybackInternal(true);
-  }, [stopPlaybackInternal]);
-
-  const getCurrentPlayhead = useCallback((): number => {
-    if (isPlaying && audioCtxRef.current && sourceNodeRef.current) {
-      const p = playbackRef.current;
-      const elapsed = audioCtxRef.current.currentTime - p.ctxStartTime;
-      const segLen = p.rangeEnd - p.rangeStart;
-      if (p.loop && segLen > 0) {
-        const rel = ((p.offsetSec - p.rangeStart) + elapsed) % segLen;
-        return p.rangeStart + rel;
+  const stopPlayback = useCallback(
+    (resetLoopCounter = true) => {
+      clearAllVoices();
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      pausedBufferOffsetRef.current = getEffectiveStart();
+      if (resetLoopCounter) {
+        loopCountRef.current = 0;
+        setLoopCount(0);
       }
-      return Math.min(p.rangeEnd, p.offsetSec + elapsed);
-    }
-    return playheadSec;
-  }, [isPlaying, playheadSec]);
-
-  const handleSeekRelative = useCallback(
-    (deltaSec: number) => {
-      if (!activeBuffer) return;
-      const current = getCurrentPlayhead();
-      const target = Math.max(0, Math.min(activeBuffer.duration, current + deltaSec));
-      setPlayheadSec(target);
-      if (isPlaying) {
-        if (target >= activeBuffer.duration - 0.005 && !loopEnabled) {
-          stopPlaybackInternal(false);
-          setPlayheadSec(activeBuffer.duration);
-        } else {
-          void startPlayback(0, activeBuffer.duration, target);
-        }
-      }
+      updateCurrentTimeDom(pausedBufferOffsetRef.current);
+      updateCrossfadeBadgeDom(false);
+      drawWaveform();
     },
-    [activeBuffer, getCurrentPlayhead, isPlaying, loopEnabled, startPlayback, stopPlaybackInternal]
+    [
+      clearAllVoices,
+      drawWaveform,
+      getEffectiveStart,
+      updateCrossfadeBadgeDom,
+      updateCurrentTimeDom,
+    ]
   );
 
-  const handlePlayLast5Seconds = useCallback(() => {
-    if (!activeBuffer) return;
-    const hasSelection = selectionEnd > selectionStart + 0.005;
-    const rangeStart = hasSelection ? selectionStart : 0;
-    const rangeEnd = hasSelection ? selectionEnd : activeBuffer.duration;
-    const startAt = Math.max(rangeStart, rangeEnd - 5);
-    setPlayheadSec(startAt);
-    void startPlayback(rangeStart, rangeEnd, startAt);
-  }, [activeBuffer, selectionEnd, selectionStart, startPlayback]);
+  const seekTo = useCallback(
+    (targetSec: number) => {
+      if (!audioBufferRef.current) return;
+      const effStart = getEffectiveStart();
+      const effEnd = getEffectiveEnd();
+      const clamped = Math.max(effStart, Math.min(targetSec, effEnd - 0.05));
+      pausedBufferOffsetRef.current = clamped;
+      updateCurrentTimeDom(clamped);
 
-  const handleFilesAdded = useCallback(
-    async (fileList: FileList | File[]) => {
-      const files = Array.from(fileList);
-      if (files.length === 0) return;
+      if (isPlayingRef.current) {
+        startPlayback(clamped);
+      } else {
+        drawWaveform();
+      }
+    },
+    [
+      drawWaveform,
+      getEffectiveEnd,
+      getEffectiveStart,
+      startPlayback,
+      updateCurrentTimeDom,
+    ]
+  );
 
+  // ==========================================
+  // 檔案載入、解碼與 8 秒範例音訊合成
+  // ==========================================
+  const applyDecodedBuffer = useCallback(
+    (decodedBuffer: AudioBuffer, displayName: string, baseName: string) => {
+      audioBufferRef.current = decodedBuffer;
+      loadedFileBaseNameRef.current = baseName || "audio";
+
+      const bounds = detectSilenceBounds(decodedBuffer);
+      detectedStartSecRef.current = bounds.startSec;
+      detectedEndSecRef.current = bounds.endSec;
+
+      waveformPeaksRef.current = computeWaveformPeaks(decodedBuffer, 700);
+      const effStart = autoTrimEnabledRef.current ? bounds.startSec : 0;
+      pausedBufferOffsetRef.current = effStart;
+      loopCountRef.current = 0;
+
+      setLoopCount(0);
+      setHasAudio(true);
+      setFileName(displayName);
+      setFileStatus(
+        `載入完成 · ${decodedBuffer.sampleRate} Hz · ${decodedBuffer.numberOfChannels} 聲道 · 原始長度 ${formatTime(decodedBuffer.duration, true)}`
+      );
+      setAudioMeta({
+        duration: decodedBuffer.duration,
+        sampleRate: decodedBuffer.sampleRate,
+        numberOfChannels: decodedBuffer.numberOfChannels,
+        detectedStartSec: bounds.startSec,
+        detectedEndSec: bounds.endSec,
+      });
+
+      updateCurrentTimeDom(effStart);
+      requestAnimationFrame(() => {
+        resizeCanvas();
+      });
+    },
+    [resizeCanvas, updateCurrentTimeDom]
+  );
+
+  const loadAudioFile = useCallback(
+    async (file: File) => {
+      if (!file) return;
+      stopPlayback(true);
+      setToast(null);
+
+      const baseName =
+        (file.name || "audio").replace(/\.[^/.]+$/, "") || "audio";
+      setFileName(file.name || "已選擇音訊檔案");
+      setFileStatus("正在讀取與解碼...");
+      setDecodingStatusText(`正在讀取與解碼「${file.name}」...`);
       setIsDecoding(true);
-      setNotice(null);
 
       try {
-        const ctx = await ensureAudioContext();
-        const decoded: AudioClip[] = [];
-        const failed: string[] = [];
-
-        for (const file of files) {
-          try {
-            const arrayBuf = await file.arrayBuffer();
-            const audioBuf = await ctx.decodeAudioData(arrayBuf.slice(0));
-            decoded.push({
-              id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-              name: file.name,
-              buffer: audioBuf,
-              history: [],
-            });
-          } catch {
-            failed.push(file.name);
-          }
+        const ctx = ensureAudioContext();
+        const arrayBuffer = await readFileAsArrayBuffer(file);
+        if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+          throw new Error("檔案內容為空，無法讀取。");
         }
 
-        if (decoded.length > 0) {
-          setClips((prev) => [...prev, ...decoded]);
-          if (!activeClipId) {
-            setActiveClipId(decoded[0].id);
-            setSelectionStart(0);
-            setSelectionEnd(decoded[0].buffer.duration);
-            setPlayheadSec(0);
-          }
-          setNotice({
-            type: failed.length > 0 ? "info" : "success",
-            message:
-              failed.length > 0
-                ? `已載入 ${decoded.length} 個音檔，${failed.length} 個檔案無法解碼 (${failed.join(", ")})。`
-                : `已載入 ${decoded.length} 個音檔至佇列。`,
-          });
-        } else if (failed.length > 0) {
-          setNotice({
-            type: "error",
-            message: `無法解碼選取的音訊檔案：${failed.join(", ")}`,
-          });
-        }
+        setDecodingStatusText("正在以 Web Audio API 解碼音訊...");
+        const decoded = await decodeAudioDataSafe(ctx, arrayBuffer);
+
+        applyDecodedBuffer(decoded, file.name, baseName);
+        showToast(
+          `「${file.name}」載入完成！可立即播放試聽或離線烘焙無縫 WAV。`,
+          "success"
+        );
       } catch (err) {
-        setNotice({
-          type: "error",
-          message: err instanceof Error ? err.message : "音檔解碼失敗。",
-        });
+        console.error("音訊載入失敗:", err);
+        audioBufferRef.current = null;
+        waveformPeaksRef.current = new Float32Array(0);
+        setHasAudio(false);
+        setAudioMeta(null);
+        setFileStatus("載入失敗，請嘗試其他音訊檔案（如 MP3、WAV、OGG）");
+        showToast(
+          `無法解碼「${file.name}」：請確認檔案未損毀且為瀏覽器支援的音訊格式。`,
+          "error"
+        );
       } finally {
         setIsDecoding(false);
       }
     },
-    [activeClipId, ensureAudioContext]
+    [applyDecodedBuffer, ensureAudioContext, showToast, stopPlayback]
   );
 
-  const handleGenerateTestAudio = useCallback(async () => {
+  const loadDemoAudio = useCallback(async () => {
+    stopPlayback(true);
+    setToast(null);
+    setDecodingStatusText("正在合成 8 秒測試範例音訊...");
+    setIsDecoding(true);
+
     try {
-      const ctx = await ensureAudioContext();
-      const buffer = synthesizeTestBuffer(ctx);
-      const id = `synth-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const newClip: AudioClip = {
-        id,
-        name: `test_tone_440hz_${clips.length + 1}.wav`,
-        buffer,
-        history: [],
-      };
-      stopPlaybackInternal(true);
-      setClips((prev) => [...prev, newClip]);
-      setActiveClipId(id);
-      setSelectionStart(0);
-      setSelectionEnd(buffer.duration);
-      setNotice({
-        type: "success",
-        message: "已合成 4.0 秒 440Hz 立體聲測試音訊，可直接進行選區剪切、淡入淡出或頭尾銜接測試。",
-      });
-    } catch (err) {
-      setNotice({
-        type: "error",
-        message: err instanceof Error ? err.message : "無法產生測試音訊。",
-      });
-    }
-  }, [clips.length, ensureAudioContext, stopPlaybackInternal]);
-
-  const handleSelectClip = useCallback(
-    (clip: AudioClip) => {
-      if (clip.id === activeClipId) return;
-      stopPlaybackInternal(true);
-      setActiveClipId(clip.id);
-      setSelectionStart(0);
-      setSelectionEnd(clip.buffer.duration);
-    },
-    [activeClipId, stopPlaybackInternal]
-  );
-
-  const handleMoveClip = useCallback((index: number, direction: -1 | 1) => {
-    setClips((prev) => {
-      const target = index + direction;
-      if (target < 0 || target >= prev.length) return prev;
-      const next = [...prev];
-      const temp = next[index];
-      next[index] = next[target];
-      next[target] = temp;
-      return next;
-    });
-  }, []);
-
-  const handleRemoveClip = useCallback(
-    (id: string) => {
-      if (id === activeClipId) {
-        stopPlaybackInternal(true);
+      const sampleRate = 44100;
+      const totalDuration = 8.4; // 含頭尾各 0.2s 靜音，中間 8.0s 音樂
+      const win = window as WindowWithWebkitAudio;
+      const OfflineCtxClass =
+        window.OfflineAudioContext || win.webkitOfflineAudioContext;
+      if (!OfflineCtxClass) {
+        throw new Error("瀏覽器不支援 OfflineAudioContext");
       }
-      setClips((prev) => {
-        const next = prev.filter((c) => c.id !== id);
-        if (id === activeClipId) {
-          const fallback = next[0] ?? null;
-          setActiveClipId(fallback ? fallback.id : null);
-          setSelectionStart(0);
-          setSelectionEnd(fallback ? fallback.buffer.duration : 0);
-        }
-        return next;
-      });
-    },
-    [activeClipId, stopPlaybackInternal]
-  );
-
-  const commitActiveBufferEdit = useCallback(
-    (newBuffer: AudioBuffer, successMessage: string) => {
-      if (!activeClipId) return;
-      stopPlaybackInternal(true);
-      setClips((prev) =>
-        prev.map((clip) => {
-          if (clip.id !== activeClipId) return clip;
-          const nextHistory = [...clip.history, clip.buffer].slice(-MAX_UNDO_STEPS);
-          return {
-            ...clip,
-            buffer: newBuffer,
-            history: nextHistory,
-          };
-        })
+      const offlineCtx = new OfflineCtxClass(
+        2,
+        Math.round(totalDuration * sampleRate),
+        sampleRate
       );
-      setSelectionStart(0);
-      setSelectionEnd(newBuffer.duration);
-      setNotice({ type: "success", message: successMessage });
-    },
-    [activeClipId, stopPlaybackInternal]
-  );
 
-  const handleUndo = useCallback(() => {
-    if (!activeClip || activeClip.history.length === 0) return;
-    stopPlaybackInternal(true);
-    const previousBuffer = activeClip.history[activeClip.history.length - 1];
-    setClips((prev) =>
-      prev.map((clip) => {
-        if (clip.id !== activeClip.id) return clip;
-        return {
-          ...clip,
-          buffer: previousBuffer,
-          history: clip.history.slice(0, -1),
-        };
-      })
-    );
-    setSelectionStart(0);
-    setSelectionEnd(previousBuffer.duration);
-    setNotice({ type: "info", message: "已還原上一步音訊編輯。" });
-  }, [activeClip, stopPlaybackInternal]);
+      const master = offlineCtx.createGain();
+      master.gain.value = 0.45;
+      master.connect(offlineCtx.destination);
 
-  const handleTrim = useCallback(async () => {
-    if (!activeBuffer) return;
-    try {
-      const ctx = await ensureAudioContext();
-      const trimmed = trimAudioBuffer(ctx, activeBuffer, selectionStart, selectionEnd);
-      commitActiveBufferEdit(
-        trimmed,
-        `已保留選區 ${formatTime(selectionStart)} - ${formatTime(selectionEnd)} (新長度 ${formatTime(trimmed.duration)})。`
+      // 4 個和弦（Am7 -> Fmaj7 -> Cmaj7 -> G6），每個 2 秒
+      const chords = [
+        [220.0, 261.63, 329.63, 392.0], // Am7
+        [174.61, 220.0, 261.63, 329.63], // Fmaj7
+        [196.0, 261.63, 329.63, 392.0], // Cmaj7
+        [196.0, 246.94, 293.66, 329.63], // G6
+      ];
+
+      const startOffset = 0.2;
+      chords.forEach((notes, chordIdx) => {
+        const t0 = startOffset + chordIdx * 2.0;
+        const t1 = t0 + 2.05;
+
+        notes.forEach((freq, noteIdx) => {
+          const osc = offlineCtx.createOscillator();
+          const filter = offlineCtx.createBiquadFilter();
+          const env = offlineCtx.createGain();
+
+          osc.type = noteIdx === 0 ? "triangle" : "sine";
+          osc.frequency.setValueAtTime(freq, t0);
+
+          filter.type = "lowpass";
+          filter.frequency.setValueAtTime(1400, t0);
+
+          env.gain.setValueAtTime(0.0001, t0);
+          env.gain.linearRampToValueAtTime(0.22 / notes.length, t0 + 0.18);
+          env.gain.setValueAtTime(0.2 / notes.length, t1 - 0.25);
+          env.gain.linearRampToValueAtTime(0.0001, t1);
+
+          osc.connect(filter);
+          filter.connect(env);
+          env.connect(master);
+
+          osc.start(t0);
+          osc.stop(t1 + 0.02);
+        });
+      });
+
+      const rendered = await offlineCtx.startRendering();
+      applyDecodedBuffer(
+        rendered,
+        "範例和弦樂段 (Demo Synth Loop · 8s)",
+        "demo_synth_loop"
+      );
+      showToast(
+        "已載入內建 8 秒測試範例音訊！請按播放或直接點「跳至接縫前 5 秒試聽」。",
+        "success"
       );
     } catch (err) {
-      setNotice({
-        type: "error",
-        message: err instanceof Error ? err.message : "保留選區失敗。",
-      });
-    }
-  }, [activeBuffer, commitActiveBufferEdit, ensureAudioContext, selectionEnd, selectionStart]);
-
-  const handleCut = useCallback(async () => {
-    if (!activeBuffer) return;
-    try {
-      const ctx = await ensureAudioContext();
-      const cut = cutAudioBuffer(ctx, activeBuffer, selectionStart, selectionEnd);
-      commitActiveBufferEdit(
-        cut,
-        `已剪除選區 ${formatTime(selectionStart)} - ${formatTime(selectionEnd)} (新長度 ${formatTime(cut.duration)})。`
+      console.error("合成範例音訊失敗:", err);
+      showToast(
+        "無法合成測試範例音訊，請確認瀏覽器支援 Web Audio API。",
+        "error"
       );
-    } catch (err) {
-      setNotice({
-        type: "error",
-        message: err instanceof Error ? err.message : "剪除選區失敗。",
-      });
-    }
-  }, [activeBuffer, commitActiveBufferEdit, ensureAudioContext, selectionEnd, selectionStart]);
-
-  const handleApplyFades = useCallback(async () => {
-    if (!activeBuffer) return;
-    if (fadeInSec <= 0 && fadeOutSec <= 0) {
-      setNotice({
-        type: "info",
-        message: "請設定大於 0 秒的淡入或淡出時間。",
-      });
-      return;
-    }
-    try {
-      const ctx = await ensureAudioContext();
-      const processed = applyFadesToBuffer(
-        ctx,
-        activeBuffer,
-        fadeInSec,
-        fadeOutSec,
-        fadeCurve
-      );
-      commitActiveBufferEdit(
-        processed,
-        `已套用 ${fadeCurve === "equal-power" ? "Sin/Cos 等功率" : "線性"} 淡入 (${fadeInSec.toFixed(2)}s) / 淡出 (${fadeOutSec.toFixed(2)}s)。`
-      );
-    } catch (err) {
-      setNotice({
-        type: "error",
-        message: err instanceof Error ? err.message : "套用淡入淡出失敗。",
-      });
-    }
-  }, [activeBuffer, commitActiveBufferEdit, ensureAudioContext, fadeCurve, fadeInSec, fadeOutSec]);
-
-  const handleMergeAll = useCallback(async () => {
-    if (clips.length < 2) {
-      setNotice({
-        type: "info",
-        message: "至少需要 2 個音軌才能進行多檔合併。",
-      });
-      return;
-    }
-    setIsMerging(true);
-    try {
-      const ctx = await ensureAudioContext();
-      const merged = await mergeAudioBuffers(
-        ctx,
-        clips.map((c) => c.buffer),
-        overlapSec,
-        crossfadeCurve
-      );
-      const id = `merged-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const mergedClip: AudioClip = {
-        id,
-        name: `merged_${clips.length}tracks.wav`,
-        buffer: merged,
-        history: [],
-      };
-      stopPlaybackInternal(true);
-      setClips((prev) => [...prev, mergedClip]);
-      setActiveClipId(id);
-      setSelectionStart(0);
-      setSelectionEnd(merged.duration);
-      setNotice({
-        type: "success",
-        message: `已使用 ${crossfadeCurve === "equal-power" ? "Sin/Cos 等功率" : "線性"} 曲線合併 ${clips.length} 個音軌 (重疊 ${overlapSec.toFixed(2)}s，總長 ${formatTime(merged.duration)})。`,
-      });
-    } catch (err) {
-      setNotice({
-        type: "error",
-        message: err instanceof Error ? err.message : "多檔合併失敗。",
-      });
     } finally {
-      setIsMerging(false);
+      setIsDecoding(false);
     }
-  }, [clips, crossfadeCurve, ensureAudioContext, overlapSec, stopPlaybackInternal]);
+  }, [applyDecodedBuffer, showToast, stopPlayback]);
 
-  const handleHeadToTailSeam = useCallback(async () => {
-    if (!activeBuffer) return;
+  // ==========================================
+  // OfflineAudioContext 離線烘焙與 16-bit WAV 匯出
+  // ==========================================
+  const bakeAndExportWav = useCallback(async () => {
+    const audioBuffer = audioBufferRef.current;
+    if (!audioBuffer || isExporting) return;
+
+    setIsExporting(true);
+
     try {
-      const ctx = await ensureAudioContext();
-      const seamed = applyHeadToTailSeam(ctx, activeBuffer, overlapSec, crossfadeCurve);
-      commitActiveBufferEdit(
-        seamed,
-        `已完成單軌頭尾銜接 (${crossfadeCurve === "equal-power" ? "Sin/Cos 等功率" : "線性"}，重疊 ${overlapSec.toFixed(2)}s)，開啟循環播放即可聆聽無縫接點。`
+      const startTime = getEffectiveStart();
+      const endTime = getEffectiveEnd();
+      const D = endTime - startTime;
+      const C = getClampedCrossfade();
+      const L = C > 0.001 ? D - C : D;
+
+      const sampleRate = audioBuffer.sampleRate;
+      const numChannels = audioBuffer.numberOfChannels;
+      const totalFrames = Math.max(1, Math.round(L * sampleRate));
+
+      const win = window as WindowWithWebkitAudio;
+      const OfflineCtxClass =
+        window.OfflineAudioContext || win.webkitOfflineAudioContext;
+      if (!OfflineCtxClass) {
+        throw new Error("瀏覽器不支援 OfflineAudioContext");
+      }
+      const offlineCtx = new OfflineCtxClass(
+        numChannels,
+        totalFrames,
+        sampleRate
       );
-      setLoopEnabled(true);
-    } catch (err) {
-      setNotice({
-        type: "error",
-        message: err instanceof Error ? err.message : "頭尾銜接處理失敗。",
-      });
-    }
-  }, [activeBuffer, commitActiveBufferEdit, crossfadeCurve, ensureAudioContext, overlapSec]);
 
-  const handleExportWav = useCallback(() => {
-    if (!activeBuffer) return;
-    try {
-      const blob = encodeWav(activeBuffer);
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      const safeName = (exportFilename.trim() || "edited_audio").replace(/\.wav$/i, "");
-      anchor.href = url;
-      anchor.download = `${safeName}.wav`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      if (C > 0.001) {
+        // 音軌 1（主體 + 結尾淡出）
+        const src1 = offlineCtx.createBufferSource();
+        src1.buffer = audioBuffer;
+        const gain1 = offlineCtx.createGain();
+        const fadeStart = Math.max(0, L - C);
 
-      setNotice({
-        type: "success",
-        message: `已匯出 16-bit PCM WAV：${safeName}.wav (${formatBytes(blob.size)})`,
-      });
-    } catch (err) {
-      setNotice({
-        type: "error",
-        message: err instanceof Error ? err.message : "WAV 匯出失敗。",
-      });
-    }
-  }, [activeBuffer, exportFilename]);
+        gain1.gain.setValueAtTime(1, 0);
+        if (fadeCurveTypeRef.current === "equal-power") {
+          gain1.gain.setValueAtTime(1, fadeStart);
+          gain1.gain.setValueCurveAtTime(equalPowerFadeOut, fadeStart, C);
+        } else {
+          gain1.gain.setValueAtTime(1, fadeStart);
+          gain1.gain.linearRampToValueAtTime(0, L);
+        }
 
-  // Canvas pointer events for range selection & click-to-seek
-  const clientXToTime = useCallback(
-    (clientX: number): number => {
-      const canvas = canvasRef.current;
-      if (!canvas || duration <= 0) return 0;
-      const rect = canvas.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      return ratio * duration;
-    },
-    [duration]
-  );
+        src1.connect(gain1);
+        gain1.connect(offlineCtx.destination);
+        src1.start(0, startTime + C, L);
 
-  const handleCanvasPointerDown = useCallback(
-    (e: React.PointerEvent<HTMLCanvasElement>) => {
-      if (!activeBuffer || duration <= 0) return;
-      e.currentTarget.setPointerCapture(e.pointerId);
-      const t = clientXToTime(e.clientX);
-      dragRef.current = {
-        active: true,
-        anchorSec: t,
-        startClientX: e.clientX,
-        moved: false,
-      };
-    },
-    [activeBuffer, clientXToTime, duration]
-  );
+        // 音軌 2（開頭淡入重疊至結尾）
+        const src2 = offlineCtx.createBufferSource();
+        src2.buffer = audioBuffer;
+        const gain2 = offlineCtx.createGain();
 
-  const handleCanvasPointerMove = useCallback(
-    (e: React.PointerEvent<HTMLCanvasElement>) => {
-      if (!dragRef.current.active || duration <= 0) return;
-      if (Math.abs(e.clientX - dragRef.current.startClientX) >= 5) {
-        dragRef.current.moved = true;
+        gain2.gain.setValueAtTime(0, 0);
+        if (fadeCurveTypeRef.current === "equal-power") {
+          gain2.gain.setValueAtTime(0, fadeStart);
+          gain2.gain.setValueCurveAtTime(equalPowerFadeIn, fadeStart, C);
+        } else {
+          gain2.gain.setValueAtTime(0, fadeStart);
+          gain2.gain.linearRampToValueAtTime(1, L);
+        }
+
+        src2.connect(gain2);
+        gain2.connect(offlineCtx.destination);
+        src2.start(fadeStart, startTime, C);
+      } else {
+        const src = offlineCtx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.connect(offlineCtx.destination);
+        src.start(0, startTime, D);
       }
-      if (!dragRef.current.moved) return;
-      const cur = clientXToTime(e.clientX);
-      const a = Math.min(dragRef.current.anchorSec, cur);
-      const b = Math.max(dragRef.current.anchorSec, cur);
-      setSelectionStart(Number(a.toFixed(3)));
-      setSelectionEnd(Number(b.toFixed(3)));
+
+      const renderedBuffer = await offlineCtx.startRendering();
+      const wavBlob = encodeWav16Bit(renderedBuffer);
+
+      const downloadName = `${loadedFileBaseNameRef.current}_seamless_loop.wav`;
+      const url = URL.createObjectURL(wavBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = downloadName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+
+      showToast(
+        `已成功烘焙並下載「${downloadName}」，可直接匯入遊戲引擎或播放器無縫循環！`,
+        "success"
+      );
+    } catch (err) {
+      console.error("WAV 離線烘焙失敗:", err);
+      showToast(
+        "離線烘焙 WAV 時發生錯誤，請確認音檔長度或瀏覽器記憶體是否足夠。",
+        "error"
+      );
+    } finally {
+      setIsExporting(false);
+    }
+  }, [
+    getClampedCrossfade,
+    getEffectiveEnd,
+    getEffectiveStart,
+    isExporting,
+    showToast,
+  ]);
+
+  // ==========================================
+  // 互動控制事件處理
+  // ==========================================
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      void loadAudioFile(file);
+    }
+    e.target.value = "";
+  };
+
+  const handlePlayPause = useCallback(() => {
+    if (!audioBufferRef.current) return;
+    if (isPlayingRef.current) {
+      pausePlayback();
+    } else {
+      startPlayback(pausedBufferOffsetRef.current);
+    }
+  }, [pausePlayback, startPlayback]);
+
+  const handleJumpSeam = useCallback(() => {
+    if (!audioBufferRef.current) return;
+    const effStart = getEffectiveStart();
+    const effEnd = getEffectiveEnd();
+    const cf = getClampedCrossfade();
+    const seamStart = effEnd - cf;
+    const target = Math.max(effStart, seamStart - 5.0);
+    startPlayback(target);
+  }, [getClampedCrossfade, getEffectiveEnd, getEffectiveStart, startPlayback]);
+
+  const handleSkipSeconds = useCallback(
+    (deltaSec: number) => {
+      if (!audioBufferRef.current) return;
+      const current = getCurrentPrimaryBufferTime();
+      seekTo(current + deltaSec);
     },
-    [clientXToTime, duration]
+    [getCurrentPrimaryBufferTime, seekTo]
   );
 
-  const handleCanvasPointerUp = useCallback(
-    (e: React.PointerEvent<HTMLCanvasElement>) => {
-      if (!dragRef.current.active) return;
-      dragRef.current.active = false;
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // Ignore if not captured
+  const handleVolumeChange = (val: number) => {
+    volumeRef.current = val;
+    setVolume(val);
+    if (masterGainRef.current && audioCtxRef.current) {
+      masterGainRef.current.gain.setTargetAtTime(
+        val,
+        audioCtxRef.current.currentTime,
+        0.015
+      );
+    }
+  };
+
+  const handleCrossfadeChange = (val: number) => {
+    userCrossfadeSecRef.current = val;
+    setUserCrossfadeSec(val);
+    drawWaveform();
+  };
+
+  const handleCurveChange = (curve: FadeCurveType) => {
+    fadeCurveTypeRef.current = curve;
+    setFadeCurveType(curve);
+  };
+
+  const handleAutoTrimChange = (checked: boolean) => {
+    autoTrimEnabledRef.current = checked;
+    setAutoTrimEnabled(checked);
+
+    if (isPlayingRef.current) {
+      startPlayback(getCurrentPrimaryBufferTime());
+    } else if (audioBufferRef.current) {
+      const effStart = checked ? detectedStartSecRef.current : 0;
+      const effEnd = checked
+        ? detectedEndSecRef.current
+        : audioBufferRef.current.duration;
+      pausedBufferOffsetRef.current = Math.max(
+        effStart,
+        Math.min(pausedBufferOffsetRef.current, effEnd)
+      );
+      updateCurrentTimeDom(pausedBufferOffsetRef.current);
+      drawWaveform();
+    }
+  };
+
+  const handleWaveformClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const buffer = audioBufferRef.current;
+    const container = waveformContainerRef.current;
+    if (!buffer || !container) return;
+    const rect = container.getBoundingClientRect();
+    const ratio = Math.max(
+      0,
+      Math.min(1, (e.clientX - rect.left) / rect.width)
+    );
+    seekTo(ratio * buffer.duration);
+  };
+
+  // ==========================================
+  // 全域事件：Drag & Drop、Space 快捷鍵、ResizeObserver、卸載清理
+  // ==========================================
+  useEffect(() => {
+    const onDragEnter = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      globalDragCounterRef.current += 1;
+      setIsGlobalDragging(true);
+    };
+
+    const onDragOver = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = "copy";
       }
-      if (!dragRef.current.moved && duration > 0) {
-        const t = clientXToTime(e.clientX);
-        setPlayheadSec(t);
-        if (isPlaying && activeBuffer) {
-          if (t >= activeBuffer.duration - 0.005 && !loopEnabled) {
-            stopPlaybackInternal(false);
-            setPlayheadSec(activeBuffer.duration);
-          } else {
-            void startPlayback(0, activeBuffer.duration, t);
-          }
+    };
+
+    const onDragLeave = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      globalDragCounterRef.current = Math.max(
+        0,
+        globalDragCounterRef.current - 1
+      );
+      if (globalDragCounterRef.current === 0) {
+        setIsGlobalDragging(false);
+      }
+    };
+
+    const onDrop = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      globalDragCounterRef.current = 0;
+      setIsGlobalDragging(false);
+      setIsDropZoneHover(false);
+
+      const files = e.dataTransfer?.files;
+      if (files && files.length > 0) {
+        void loadAudioFile(files[0]);
+      }
+    };
+
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [loadAudioFile]);
+
+  // 空白鍵 (Space) 播放 / 暫停快捷鍵
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "Space" && audioBufferRef.current) {
+        const tag = document.activeElement
+          ? document.activeElement.tagName
+          : "";
+        if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "BUTTON") {
+          e.preventDefault();
+          handlePlayPause();
         }
       }
-    },
-    [activeBuffer, clientXToTime, duration, isPlaying, loopEnabled, startPlayback, stopPlaybackInternal]
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handlePlayPause]);
+
+  // 容器尺寸監聽，維持 HiDPI Canvas 清晰
+  useEffect(() => {
+    const container = waveformContainerRef.current;
+    if (!container) return;
+    resizeCanvas();
+
+    const observer = new ResizeObserver(() => {
+      resizeCanvas();
+    });
+    observer.observe(container);
+    window.addEventListener("resize", resizeCanvas);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", resizeCanvas);
+    };
+  }, [resizeCanvas]);
+
+  // 元件卸載時釋放 AudioContext 與所有節點
+  useEffect(() => {
+    return () => {
+      clearAllVoices();
+      if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
+        void audioCtxRef.current.close();
+      }
+    };
+  }, [clearAllVoices]);
+
+  // ==========================================
+  // 衍生顯示數值
+  // ==========================================
+  const effStart = audioMeta
+    ? autoTrimEnabled
+      ? audioMeta.detectedStartSec
+      : 0
+    : 0;
+  const effEnd = audioMeta
+    ? autoTrimEnabled
+      ? audioMeta.detectedEndSec
+      : audioMeta.duration
+    : 0;
+  const effDur = audioMeta ? Math.max(0.1, effEnd - effStart) : 0;
+  const maxCrossfade = audioMeta
+    ? Math.min(10, Math.floor(effDur * 0.4 * 10) / 10)
+    : 10;
+  const clampedCrossfade = Math.max(
+    0,
+    Math.min(userCrossfadeSec, maxCrossfade)
   );
 
-  const selectionDuration = Math.max(0, selectionEnd - selectionStart);
-  const canUndo = Boolean(activeClip && activeClip.history.length > 0);
+  const trimmedHeadMs = audioMeta
+    ? Math.round(audioMeta.detectedStartSec * 1000)
+    : 0;
+  const trimmedTailMs = audioMeta
+    ? Math.round((audioMeta.duration - audioMeta.detectedEndSec) * 1000)
+    : 0;
+
+  const bakedDur = audioMeta ? Math.max(0.05, effDur - clampedCrossfade) : 0;
+  const estimatedMB = audioMeta
+    ? (44 +
+        Math.round(bakedDur * audioMeta.sampleRate) *
+          audioMeta.numberOfChannels *
+          2) /
+      (1024 * 1024)
+    : 0;
+
+  const controlsDisabled = !hasAudio || isDecoding;
 
   return (
     <ToolShell
       category="音頻"
-      title="音頻剪輯台"
-      description="純前端 Web Audio API 波形繪製、區間剪切、多檔合併、淡入淡出與頭尾等功率銜接，並支援 WAV 匯出。"
+      title="無縫循環音頻工具"
+      description="Web Audio API 雙軌排程交叉淡入淡出試聽、自動略過頭尾靜音與 OfflineAudioContext 16-bit WAV 離線烘焙。"
       headerRight={
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
-            {activeBuffer
-              ? `${(activeBuffer.sampleRate / 1000).toFixed(1)}kHz · ${activeBuffer.numberOfChannels}CH · ${formatTime(activeBuffer.duration)}`
-              : "NO_ACTIVE_TRACK"}
-          </div>
-          <button
-            type="button"
-            onClick={() => void handleGenerateTestAudio()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[#22C55E] hover:text-[#22C55E]"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-[#22C55E]" />
-            <span>產生測試音訊 (440Hz)</span>
-          </button>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {hasAudio && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 px-3 py-1.5 font-medium text-[#86EFAC] transition-colors hover:bg-[#22C55E]/20"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              更換音檔
+            </button>
+          )}
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#27272A] bg-[#18181B] px-3 py-1 text-[#A1A1AA]">
+            <span className="h-2 w-2 rounded-full bg-[#22C55E]" />
+            純本地處理・不改原檔
+          </span>
         </div>
       }
     >
-      <div className="flex flex-col gap-5">
-        {/* Status Notice */}
-        {notice && (
+      {/* 自訂極簡深色滑桿與呼吸燈動畫 */}
+      <style>{`
+        .shark-range {
+          -webkit-appearance: none;
+          appearance: none;
+          background: transparent;
+          cursor: pointer;
+        }
+        .shark-range::-webkit-slider-runnable-track {
+          height: 6px;
+          border-radius: 9999px;
+          background: #27272A;
+        }
+        .shark-range::-webkit-slider-thumb {
+          -webkit-appearance: none;
+          appearance: none;
+          height: 16px;
+          width: 16px;
+          border-radius: 9999px;
+          background: #22C55E;
+          border: 2px solid #09090B;
+          box-shadow: 0 0 8px rgba(34, 197, 94, 0.45);
+          margin-top: -5px;
+          transition: transform 0.15s ease, background-color 0.15s ease;
+        }
+        .shark-range::-webkit-slider-thumb:hover {
+          transform: scale(1.15);
+          background: #4ADE80;
+        }
+        .shark-range:disabled::-webkit-slider-thumb {
+          background: #52525B;
+          box-shadow: none;
+          cursor: not-allowed;
+        }
+        @keyframes sharkPulseGlow {
+          0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55); }
+          50% { box-shadow: 0 0 12px 3px rgba(245, 158, 11, 0.5); }
+        }
+        .shark-crossfade-badge {
+          animation: sharkPulseGlow 1.2s infinite ease-in-out;
+        }
+      `}</style>
+
+      {/* 獨立檔案選取器 */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac,.webm"
+        onChange={handleFileInputChange}
+        className="sr-only"
+      />
+
+      {/* 全視窗拖曳提示遮罩 */}
+      {isGlobalDragging && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[#09090B]/90 p-6 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-xl border-2 border-dashed border-[#22C55E] bg-[#111113]/95 p-10 text-center shadow-2xl">
+            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-[#22C55E]/15 text-[#22C55E]">
+              <Upload className="h-7 w-7" />
+            </div>
+            <p className="text-lg font-bold text-[#FAFAFA]">
+              放開滑鼠即可匯入音訊檔案
+            </p>
+            <p className="mt-2 text-sm text-[#A1A1AA]">
+              純前端本地解碼，不會上傳或修改你的原檔
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-4">
+        {/* 訊息提示橫幅 */}
+        {toast && (
           <div
-            className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs ${
-              notice.type === "error"
-                ? "border-red-500/40 bg-red-500/10 text-red-300"
-                : notice.type === "success"
-                  ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[var(--text-primary)]"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)]"
+            className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 text-sm font-medium transition-all ${
+              toast.type === "error"
+                ? "border-red-500/40 bg-red-500/10 text-red-200"
+                : toast.type === "success"
+                  ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#86EFAC]"
+                  : "border-[#27272A] bg-[#18181B] text-[#E4E4E7]"
             }`}
           >
-            <div className="flex items-center gap-2 font-mono">
-              {notice.type === "error" ? (
-                <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
-              ) : (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-[#22C55E]" />
-              )}
-              <span>{notice.message}</span>
+            <div className="flex items-center gap-2.5">
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  toast.type === "error"
+                    ? "bg-red-400"
+                    : toast.type === "success"
+                      ? "bg-[#22C55E]"
+                      : "bg-[#A1A1AA]"
+                }`}
+              />
+              <span>{toast.message}</span>
             </div>
             <button
               type="button"
-              onClick={() => setNotice(null)}
-              className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              aria-label="關閉訊息"
+              onClick={() => setToast(null)}
+              className="shrink-0 cursor-pointer rounded-md p-1 opacity-75 transition-opacity hover:bg-white/5 hover:opacity-100"
+              aria-label="關閉提示"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="h-4 w-4" />
             </button>
           </div>
         )}
 
-        {/* Primary Waveform & Transport Deck */}
-        <section className="wb-card rounded-lg p-4 sm:p-5">
+        {/* 1. 檔案拖曳與選取區 */}
+        <section
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setIsDropZoneHover(true);
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setIsDropZoneHover(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            globalDragCounterRef.current = 0;
+            setIsGlobalDragging(false);
+            setIsDropZoneHover(false);
+            const files = e.dataTransfer?.files;
+            if (files && files.length > 0) {
+              void loadAudioFile(files[0]);
+            }
+          }}
+          className={`relative rounded-lg border-2 border-dashed bg-[#111113] p-5 transition-colors ${
+            isDropZoneHover
+              ? "border-[#22C55E] bg-[#18181B]"
+              : "border-[#27272A] hover:border-[#3F3F46]"
+          }`}
+        >
+          <div className="flex flex-col items-center justify-between gap-4 md:flex-row">
+            <div className="flex items-center gap-4 text-center md:text-left">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#27272A] bg-[#09090B] text-[#22C55E]">
+                <Music className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold text-[#FAFAFA] sm:text-base">
+                  {fileName}
+                </p>
+                <p className="mt-0.5 font-mono text-xs text-[#A1A1AA]">
+                  {fileStatus}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-md bg-[#22C55E] px-4 py-2 text-xs font-bold text-[#052E16] transition-colors hover:bg-[#16A34A] active:scale-[0.98] sm:text-sm"
+              >
+                <Upload className="h-4 w-4" />
+                選擇音訊檔案
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void loadDemoAudio()}
+                disabled={isDecoding}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-4 py-2 text-xs font-medium text-[#E4E4E7] transition-colors hover:border-[#52525B] hover:bg-[#27272A]/60 disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.98] sm:text-sm"
+              >
+                <Sparkles className="h-4 w-4 text-[#22C55E]" />
+                載入測試範例音訊
+              </button>
+            </div>
+          </div>
+
+          {/* 讀取與解碼進度條 */}
+          {isDecoding && (
+            <div className="mt-4">
+              <div className="mb-1.5 flex items-center justify-between text-xs text-[#86EFAC]">
+                <span>{decodingStatusText}</span>
+                <span className="font-mono">Decoding</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#27272A]">
+                <div className="h-full w-2/3 animate-pulse rounded-full bg-[#22C55E]" />
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* 2. 互動式波形畫布卡片 */}
+        <section className="rounded-lg border border-[#27272A] bg-[#111113] p-4 sm:p-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <AudioWaveform className="h-4 w-4 shrink-0 text-[#22C55E]" />
-              <span className="font-mono text-xs font-medium tracking-wider text-[var(--text-muted)]">
-                WAVEFORM_VIEWPORT
+            <div className="flex items-center gap-3">
+              <span className="text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                互動波形檢視器
               </span>
-              {activeClip && (
-                <span className="truncate rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs text-[var(--text-primary)]">
-                  {activeClip.name}
+              <span
+                ref={crossfadeIndicatorRef}
+                className="shark-crossfade-badge hidden items-center gap-1.5 rounded-full border border-[#22C55E]/50 bg-[#22C55E]/15 px-2.5 py-0.5 text-xs font-semibold text-[#86EFAC]"
+              >
+                <span className="h-2 w-2 rounded-full bg-[#22C55E]" />
+                交叉銜接中
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3 font-mono text-xs">
+              <div className="text-[#D4D4D8]">
+                <span
+                  ref={currentTimeDisplayRef}
+                  className="font-semibold text-[#22C55E]"
+                >
+                  00:00.0
                 </span>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={!canUndo}
-                onClick={handleUndo}
-                className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Undo2 className="h-3.5 w-3.5" />
-                <span>復原 ({activeClip?.history.length ?? 0})</span>
-              </button>
-              <button
-                type="button"
-                disabled={!activeBuffer}
-                onClick={() => {
-                  setSelectionStart(0);
-                  setSelectionEnd(duration);
-                }}
-                className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span>全選區間</span>
-              </button>
+                <span className="mx-1 text-[#71717A]">/</span>
+                <span className="text-[#A1A1AA]">
+                  {audioMeta ? formatTime(audioMeta.duration) : "00:00.0"}
+                </span>
+              </div>
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] px-2.5 py-1 text-[#A1A1AA]">
+                循環次數：
+                <span className="font-bold text-[#FAFAFA]">{loopCount}</span>
+              </div>
             </div>
           </div>
 
-          {/* Interactive HiDPI Canvas */}
+          {/* Canvas 容器 */}
           <div
-            ref={canvasContainerRef}
-            className="relative overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)]"
+            ref={waveformContainerRef}
+            onClick={handleWaveformClick}
+            className="relative h-40 w-full cursor-pointer select-none overflow-hidden rounded-md border border-[#27272A] bg-[#09090B] sm:h-48"
           >
-            <canvas
-              ref={canvasRef}
-              onPointerDown={handleCanvasPointerDown}
-              onPointerMove={handleCanvasPointerMove}
-              onPointerUp={handleCanvasPointerUp}
-              className="block h-[208px] w-full cursor-crosshair touch-none select-none"
-            />
+            <canvas ref={waveformCanvasRef} className="block h-full w-full" />
+            {!hasAudio && (
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4 text-center text-[#71717A]">
+                <AudioWaveform className="mb-2 h-8 w-8 opacity-40" />
+                <span className="text-xs sm:text-sm">
+                  載入音訊後將顯示完整波形，點擊任意位置即可跳轉進度
+                </span>
+              </div>
+            )}
           </div>
 
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[var(--text-muted)]">
-            <span>拖曳波形以選取區間，單擊可定位播放頭；琥珀色虛線為淡入/淡出預覽範圍</span>
-            <span>
-              PLAYHEAD:{" "}
-              <span className="text-[var(--text-primary)]">
-                {formatTime(playheadSec)}
-              </span>{" "}
-              / {formatTime(duration)}
-            </span>
+          {/* 圖例說明 */}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#A1A1AA]">
+            <div className="flex flex-wrap items-center gap-4">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-sm border border-[#52525B] bg-[#3F3F46]/60" />
+                已略過頭尾靜音
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-sm border border-[#22C55E]/60 bg-[#22C55E]/25" />
+                Crossfade 重疊區間
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-0.5 bg-[#22C55E]" />
+                主播放頭 / 淡入軌
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-0.5 bg-[#F59E0B]" />
+                淡出軌播放頭
+              </span>
+            </div>
+            <span className="text-[#71717A]">提示：點擊波形可即時跳轉</span>
           </div>
+        </section>
 
-          {/* Transport + Selection Range Controls */}
-          <div className="mt-4 flex flex-col gap-3 border-t border-[var(--border-subtle)] pt-4">
-            {/* Playback Transport & Quick Seek */}
-            <div className="flex flex-wrap items-center gap-2">
+        {/* 3. 播放控制列 */}
+        <section className="rounded-lg border border-[#27272A] bg-[#111113] p-4 sm:p-5">
+          <div className="flex flex-col items-center justify-between gap-4 lg:flex-row">
+            <div className="flex w-full flex-wrap items-center justify-center gap-2.5 lg:w-auto lg:justify-start">
               <button
                 type="button"
-                disabled={!activeBuffer}
-                onClick={handlePlayToggle}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#22C55E] px-3.5 py-1.5 font-mono text-xs font-semibold text-[#052E16] transition-colors hover:bg-[#16A34A] disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={controlsDisabled}
+                onClick={handlePlayPause}
+                className="inline-flex min-w-[116px] cursor-pointer items-center justify-center gap-2 rounded-md bg-[#22C55E] px-5 py-2.5 text-sm font-bold text-[#052E16] transition-colors hover:bg-[#16A34A] disabled:cursor-not-allowed disabled:bg-[#27272A] disabled:text-[#71717A] active:scale-[0.98]"
               >
                 {isPlaying ? (
-                  <>
-                    <Pause className="h-3.5 w-3.5" />
-                    <span>暫停</span>
-                  </>
+                  <Pause className="h-4 w-4 fill-current" />
                 ) : (
-                  <>
-                    <Play className="h-3.5 w-3.5" />
-                    <span>播放</span>
-                  </>
+                  <Play className="h-4 w-4 fill-current" />
                 )}
+                <span>{isPlaying ? "暫停" : "播放"}</span>
               </button>
 
               <button
                 type="button"
-                disabled={!activeBuffer}
-                onClick={handlePlaySelection}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={controlsDisabled}
+                onClick={() => stopPlayback(true)}
+                className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-3.5 py-2.5 text-sm font-medium text-[#E4E4E7] transition-colors hover:border-[#52525B] hover:bg-[#27272A]/60 disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.98]"
               >
-                <Play className="h-3.5 w-3.5 text-[#22C55E]" />
-                <span>播放選區</span>
+                <Square className="h-3.5 w-3.5 fill-current" />
+                停止重置
               </button>
 
               <button
                 type="button"
-                disabled={!activeBuffer}
-                onClick={handleStop}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={controlsDisabled}
+                onClick={() => handleSkipSeconds(-10)}
+                className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-2.5 font-mono text-xs font-semibold text-[#E4E4E7] transition-colors hover:border-[#52525B] hover:bg-[#27272A]/60 disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.98]"
+                title="倒退 10 秒"
               >
-                <Square className="h-3.5 w-3.5" />
-                <span>停止</span>
+                <Rewind className="h-3.5 w-3.5 text-[#A1A1AA]" />
+                -10s
               </button>
 
               <button
                 type="button"
-                disabled={!activeBuffer}
-                onClick={() => setLoopEnabled((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 font-mono text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-                  loopEnabled
-                    ? "border-[#22C55E] bg-[#22C55E]/15 text-[#22C55E]"
-                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-hover)]"
-                }`}
+                disabled={controlsDisabled}
+                onClick={() => handleSkipSeconds(10)}
+                className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-md border border-[#27272A] bg-[#18181B] px-3 py-2.5 font-mono text-xs font-semibold text-[#E4E4E7] transition-colors hover:border-[#52525B] hover:bg-[#27272A]/60 disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.98]"
+                title="快轉 10 秒"
               >
-                <Repeat className="h-3.5 w-3.5" />
-                <span>循環</span>
-              </button>
-
-              <div className="mx-0.5 hidden h-5 w-px bg-[var(--border-subtle)] sm:block" />
-
-              <button
-                type="button"
-                disabled={!activeBuffer}
-                onClick={() => handleSeekRelative(-10)}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
-                title="往前跳轉 10 秒"
-              >
-                <Rewind className="h-3.5 w-3.5" />
-                <span>-10s</span>
+                +10s
+                <FastForward className="h-3.5 w-3.5 text-[#A1A1AA]" />
               </button>
 
               <button
                 type="button"
-                disabled={!activeBuffer}
-                onClick={() => handleSeekRelative(10)}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
-                title="往後跳轉 10 秒"
+                disabled={controlsDisabled}
+                onClick={handleJumpSeam}
+                className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 px-4 py-2.5 text-sm font-semibold text-[#86EFAC] transition-colors hover:bg-[#22C55E]/20 disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.98]"
               >
-                <FastForward className="h-3.5 w-3.5" />
-                <span>+10s</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={!activeBuffer}
-                onClick={handlePlayLast5Seconds}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[#22C55E] hover:text-[#22C55E] disabled:cursor-not-allowed disabled:opacity-40"
-                title="跳至當前選取區段（或整段音檔）結尾前 5 秒並開始播放"
-              >
-                <SkipForward className="h-3.5 w-3.5 text-[#22C55E]" />
-                <span>尾端前 5 秒</span>
+                <SkipForward className="h-4 w-4 text-[#22C55E]" />
+                跳至接縫前 5 秒試聽
               </button>
             </div>
 
-            {/* Selection Inputs & Trim/Cut */}
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1 font-mono text-xs">
-                <span className="text-[var(--text-muted)]">START(s)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={duration}
-                  step={0.01}
-                  disabled={!activeBuffer}
-                  value={Number(selectionStart.toFixed(3))}
-                  onChange={(e) => {
-                    const val = Math.max(0, Math.min(duration, Number(e.target.value) || 0));
-                    setSelectionStart(val);
-                    if (val > selectionEnd) setSelectionEnd(val);
-                  }}
-                  className="w-16 bg-transparent text-right text-[var(--text-primary)] focus:outline-none disabled:opacity-40"
-                />
-              </label>
-
-              <label className="flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1 font-mono text-xs">
-                <span className="text-[var(--text-muted)]">END(s)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={duration}
-                  step={0.01}
-                  disabled={!activeBuffer}
-                  value={Number(selectionEnd.toFixed(3))}
-                  onChange={(e) => {
-                    const val = Math.max(0, Math.min(duration, Number(e.target.value) || 0));
-                    setSelectionEnd(val);
-                    if (val < selectionStart) setSelectionStart(val);
-                  }}
-                  className="w-16 bg-transparent text-right text-[var(--text-primary)] focus:outline-none disabled:opacity-40"
-                />
-              </label>
-
-              <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                LEN {formatTime(selectionDuration)}
+            {/* 音量控制 */}
+            <div className="flex w-full items-center gap-3 rounded-md border border-[#27272A] bg-[#09090B] px-3.5 py-2 lg:w-52">
+              <Volume2 className="h-4 w-4 shrink-0 text-[#22C55E]" />
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={volume}
+                onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
+                className="shark-range w-full"
+                aria-label="音量控制"
+              />
+              <span className="w-9 text-right font-mono text-xs text-[#D4D4D8]">
+                {Math.round(volume * 100)}%
               </span>
-
-              <button
-                type="button"
-                disabled={!activeBuffer || selectionDuration <= 0.001}
-                onClick={() => void handleTrim()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[#22C55E] hover:text-[#22C55E] disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Scissors className="h-3.5 w-3.5" />
-                <span>保留選區 (Trim)</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={!activeBuffer || selectionDuration <= 0.001}
-                onClick={() => void handleCut()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-red-400 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Scissors className="h-3.5 w-3.5" />
-                <span>剪除選區 (Cut)</span>
-              </button>
             </div>
           </div>
         </section>
 
-        {/* Bento Workspace Grid */}
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          {/* Left Column: Upload & Clip Queue */}
-          <section className="wb-card flex flex-col gap-4 rounded-lg p-4 sm:p-5 lg:col-span-5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <FileAudio className="h-4 w-4 text-[#22C55E]" />
-                <h2 className="font-mono text-xs font-medium tracking-wider text-[var(--text-primary)]">
-                  音軌佇列
+        {/* 4. DSP 引擎設定面板 */}
+        <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {/* Crossfade 與曲線設定 */}
+          <div className="space-y-5 rounded-lg border border-[#27272A] bg-[#111113] p-5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#FAFAFA]">
+                  Crossfade 交叉淡入淡出時間
                 </h2>
+                <p className="mt-0.5 text-xs text-[#A1A1AA]">
+                  調整頭尾重疊秒數，即時套用於下一次循環銜接
+                </p>
               </div>
-              <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                {clips.length} TRACKS
+              <span className="shrink-0 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 px-3 py-1 font-mono text-sm font-bold text-[#22C55E]">
+                {clampedCrossfade.toFixed(1)} 秒
               </span>
             </div>
 
-            {/* Drag-and-drop Upload Zone */}
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDraggingFiles(true);
-              }}
-              onDragLeave={() => setIsDraggingFiles(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDraggingFiles(false);
-                if (e.dataTransfer.files.length > 0) {
-                  void handleFilesAdded(e.dataTransfer.files);
-                }
-              }}
-              onClick={() => fileInputRef.current?.click()}
-              className={`flex cursor-pointer flex-col items-center justify-center gap-2 rounded-md border border-dashed px-4 py-5 text-center transition-colors ${
-                isDraggingFiles
-                  ? "border-[#22C55E] bg-[#22C55E]/10"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--border-hover)]"
-              }`}
-            >
-              <Upload className="h-5 w-5 text-[#22C55E]" />
-              <div className="text-xs font-medium text-[var(--text-primary)]">
-                {isDecoding ? "正在解碼音訊檔案..." : "拖曳音檔至此，或點擊選擇檔案"}
-              </div>
-              <div className="font-mono text-[10px] text-[var(--text-muted)]">
-                WAV / MP3 / OGG / M4A / FLAC (支援多檔載入)
-              </div>
+            <div>
               <input
-                ref={fileInputRef}
-                type="file"
-                accept="audio/*"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  if (e.target.files && e.target.files.length > 0) {
-                    void handleFilesAdded(e.target.files);
-                    e.target.value = "";
-                  }
-                }}
+                type="range"
+                min={0}
+                max={maxCrossfade}
+                step={0.1}
+                value={clampedCrossfade}
+                onChange={(e) =>
+                  handleCrossfadeChange(parseFloat(e.target.value))
+                }
+                className="shark-range w-full"
+                aria-label="Crossfade 秒數"
               />
+              <div className="mt-1.5 flex justify-between font-mono text-[11px] text-[#71717A]">
+                <span>0.0s (無淡化)</span>
+                <span>
+                  {audioMeta
+                    ? `上限 ${maxCrossfade.toFixed(1)}s (有效長度 40%)`
+                    : "上限 10.0s"}
+                </span>
+              </div>
             </div>
 
-            {/* Clip List */}
-            <div className="flex max-h-[340px] flex-col gap-2 overflow-y-auto pr-0.5">
-              {clips.length === 0 ? (
-                <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-6 text-center font-mono text-xs text-[var(--text-muted)]">
-                  佇列為空，請上傳音檔或產生 440Hz 測試音訊
-                </div>
-              ) : (
-                clips.map((clip, idx) => {
-                  const isActive = clip.id === activeClipId;
-                  return (
-                    <div
-                      key={clip.id}
-                      onClick={() => handleSelectClip(clip)}
-                      className={`group flex cursor-pointer items-center justify-between gap-2 rounded-md border px-3 py-2.5 transition-colors ${
-                        isActive
-                          ? "border-[#22C55E] bg-[#22C55E]/10"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--border-hover)]"
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                            {String(idx + 1).padStart(2, "0")}
-                          </span>
-                          <span className="truncate text-xs font-medium text-[var(--text-primary)]">
-                            {clip.name}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--text-muted)]">
-                          <span className="text-[var(--text-secondary)]">
-                            {formatTime(clip.buffer.duration)}
-                          </span>
-                          <span>{(clip.buffer.sampleRate / 1000).toFixed(1)}kHz</span>
-                          <span>{clip.buffer.numberOfChannels}CH</span>
-                        </div>
-                      </div>
-
-                      <div
-                        className="flex shrink-0 items-center gap-1"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          disabled={idx === 0}
-                          onClick={() => handleMoveClip(idx, -1)}
-                          className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-30"
-                          title="上移"
-                          aria-label="上移音軌"
-                        >
-                          <ArrowUp className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={idx === clips.length - 1}
-                          onClick={() => handleMoveClip(idx, 1)}
-                          className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-30"
-                          title="下移"
-                          aria-label="下移音軌"
-                        >
-                          <ArrowDown className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveClip(clip.id)}
-                          className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 text-[var(--text-secondary)] hover:border-red-400 hover:text-red-300"
-                          title="移除"
-                          aria-label="移除音軌"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </section>
-
-          {/* Right Column: Fade, Crossfade Merge / Seam, WAV Export */}
-          <div className="flex flex-col gap-5 lg:col-span-7">
-            {/* Fade In / Fade Out Card */}
-            <section className="wb-card rounded-lg p-4 sm:p-5">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Volume2 className="h-4 w-4 text-[#22C55E]" />
-                  <h2 className="font-mono text-xs font-medium tracking-wider text-[var(--text-primary)]">
-                    淡入淡出
-                  </h2>
-                </div>
-
-                <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-0.5 font-mono text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setFadeCurve("linear")}
-                    className={`rounded px-2.5 py-1 transition-colors ${
-                      fadeCurve === "linear"
-                        ? "bg-[var(--bg-elevated)] text-[#22C55E]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    線性 Linear
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setFadeCurve("equal-power")}
-                    className={`rounded px-2.5 py-1 transition-colors ${
-                      fadeCurve === "equal-power"
-                        ? "bg-[var(--bg-elevated)] text-[#22C55E]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    Sin/Cos 等功率
-                  </button>
-                </div>
+            <div className="border-t border-[#27272A] pt-3">
+              <div className="mb-2.5 text-xs font-semibold text-[#D4D4D8]">
+                淡入淡出音量曲線（Fade Curve）
               </div>
-
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3">
-                  <div className="mb-2 flex items-center justify-between font-mono text-xs">
-                    <span className="text-[var(--text-secondary)]">淡入時間 (Fade In)</span>
-                    <span className="text-[var(--text-primary)]">{fadeInSec.toFixed(2)}s</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="range"
-                      min={0}
-                      max={Math.max(5, Math.floor(duration))}
-                      step={0.05}
-                      value={fadeInSec}
-                      onChange={(e) => setFadeInSec(Number(e.target.value))}
-                      className="h-1.5 flex-1 cursor-pointer accent-[#22C55E]"
-                    />
-                    <input
-                      type="number"
-                      min={0}
-                      max={60}
-                      step={0.05}
-                      value={fadeInSec}
-                      onChange={(e) => setFadeInSec(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-1 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[#22C55E] focus:outline-none"
-                    />
-                  </div>
-                </div>
-
-                <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3">
-                  <div className="mb-2 flex items-center justify-between font-mono text-xs">
-                    <span className="text-[var(--text-secondary)]">淡出時間 (Fade Out)</span>
-                    <span className="text-[var(--text-primary)]">{fadeOutSec.toFixed(2)}s</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="range"
-                      min={0}
-                      max={Math.max(5, Math.floor(duration))}
-                      step={0.05}
-                      value={fadeOutSec}
-                      onChange={(e) => setFadeOutSec(Number(e.target.value))}
-                      className="h-1.5 flex-1 cursor-pointer accent-[#22C55E]"
-                    />
-                    <input
-                      type="number"
-                      min={0}
-                      max={60}
-                      step={0.05}
-                      value={fadeOutSec}
-                      onChange={(e) => setFadeOutSec(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-1 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[#22C55E] focus:outline-none"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-3 flex justify-end">
+              <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  disabled={!activeBuffer}
-                  onClick={() => void handleApplyFades()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[#22C55E] hover:text-[#22C55E] disabled:cursor-not-allowed disabled:opacity-40"
+                  onClick={() => handleCurveChange("equal-power")}
+                  className={`cursor-pointer rounded-md border px-3 py-2.5 text-left transition-colors ${
+                    fadeCurveType === "equal-power"
+                      ? "border-[#22C55E]/60 bg-[#22C55E]/10"
+                      : "border-[#27272A] bg-[#09090B] hover:border-[#52525B]"
+                  }`}
                 >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span>套用淡入淡出</span>
+                  <div
+                    className={`text-xs font-bold ${
+                      fadeCurveType === "equal-power"
+                        ? "text-[#86EFAC]"
+                        : "text-[#E4E4E7]"
+                    }`}
+                  >
+                    等功率曲線 (Equal-Power)
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#A1A1AA]">
+                    sin/cos 計算，銜接處音量飽滿
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleCurveChange("linear")}
+                  className={`cursor-pointer rounded-md border px-3 py-2.5 text-left transition-colors ${
+                    fadeCurveType === "linear"
+                      ? "border-[#22C55E]/60 bg-[#22C55E]/10"
+                      : "border-[#27272A] bg-[#09090B] hover:border-[#52525B]"
+                  }`}
+                >
+                  <div
+                    className={`text-xs font-bold ${
+                      fadeCurveType === "linear"
+                        ? "text-[#86EFAC]"
+                        : "text-[#E4E4E7]"
+                    }`}
+                  >
+                    線性曲線 (Linear)
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#A1A1AA]">
+                    等速線性淡出與淡入
+                  </div>
                 </button>
               </div>
-            </section>
+            </div>
+          </div>
 
-            {/* Crossfade Merge & Head-to-Tail Seam Card */}
-            <section className="wb-card rounded-lg p-4 sm:p-5">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Combine className="h-4 w-4 text-[#22C55E]" />
-                  <h2 className="font-mono text-xs font-medium tracking-wider text-[var(--text-primary)]">
-                    多檔合併與頭尾銜接
-                  </h2>
-                </div>
-
-                <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-0.5 font-mono text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setCrossfadeCurve("linear")}
-                    className={`rounded px-2.5 py-1 transition-colors ${
-                      crossfadeCurve === "linear"
-                        ? "bg-[var(--bg-elevated)] text-[#22C55E]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    線性 Linear
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCrossfadeCurve("equal-power")}
-                    className={`rounded px-2.5 py-1 transition-colors ${
-                      crossfadeCurve === "equal-power"
-                        ? "bg-[var(--bg-elevated)] text-[#22C55E]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    Sin/Cos 等功率
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex flex-col justify-between gap-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3">
-                <div>
-                  <div className="mb-2 flex items-center justify-between font-mono text-xs">
-                    <span className="text-[var(--text-secondary)]">交叉重疊時間 (Overlap)</span>
-                    <span className="text-[#22C55E]">{overlapSec.toFixed(2)}s</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="range"
-                      min={0}
-                      max={5}
-                      step={0.05}
-                      value={overlapSec}
-                      onChange={(e) => setOverlapSec(Number(e.target.value))}
-                      className="h-1.5 flex-1 cursor-pointer accent-[#22C55E]"
-                    />
-                    <input
-                      type="number"
-                      min={0}
-                      max={5}
-                      step={0.05}
-                      value={overlapSec}
-                      onChange={(e) =>
-                        setOverlapSec(Math.max(0, Math.min(5, Number(e.target.value) || 0)))
-                      }
-                      className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-1 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[#22C55E] focus:outline-none"
-                    />
-                  </div>
-                </div>
-                <p className="font-mono text-[10px] leading-relaxed text-[var(--text-muted)]">
-                  {crossfadeCurve === "equal-power"
-                    ? "等功率曲線以 cos/sin 交疊，總能量恆定 (cos^2 + sin^2 = 1)，避免接點音量凹陷。"
-                    : "線性曲線以 1-t 與 t 交疊，適合高度相關或同相位的音訊銜接。"}
+          {/* 自動略過頭尾靜音設定 */}
+          <div className="flex flex-col justify-between space-y-4 rounded-lg border border-[#27272A] bg-[#111113] p-5">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-sm font-bold text-[#FAFAFA]">
+                  自動略過頭尾靜音（Auto-Trim）
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-[#A1A1AA]">
+                  自動偵測並跳過 MP3 編碼時產生的頭尾靜音填充（振幅 &lt;{" "}
+                  <span className="font-mono">0.003</span>
+                  ），避免循環銜接處出現空白停頓。
                 </p>
               </div>
 
-              <div className="mt-4 flex flex-wrap items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  disabled={clips.length < 2 || isMerging}
-                  onClick={() => void handleMergeAll()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[#22C55E] hover:text-[#22C55E] disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Combine className="h-3.5 w-3.5" />
-                  <span>
-                    {isMerging
-                      ? "合併處理中..."
-                      : `合併所有音軌 (${clips.length})`}
-                  </span>
-                </button>
+              <label className="relative mt-0.5 inline-flex shrink-0 cursor-pointer items-center">
+                <input
+                  type="checkbox"
+                  checked={autoTrimEnabled}
+                  onChange={(e) => handleAutoTrimChange(e.target.checked)}
+                  className="peer sr-only"
+                />
+                <div className="h-6 w-11 rounded-full bg-[#27272A] transition-colors after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-[#FAFAFA] after:transition-all after:content-[''] peer-checked:bg-[#22C55E] peer-checked:after:translate-x-5" />
+              </label>
+            </div>
 
-                <button
-                  type="button"
-                  disabled={!activeBuffer || overlapSec <= 0}
-                  onClick={() => void handleHeadToTailSeam()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[#22C55E] hover:text-[#22C55E] disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Repeat className="h-3.5 w-3.5 text-[#22C55E]" />
-                  <span>單軌頭尾銜接 (Loop Seam)</span>
-                </button>
-              </div>
-            </section>
-
-            {/* WAV Export Card */}
-            <section className="wb-card rounded-lg p-4 sm:p-5">
-              <div className="mb-3 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Download className="h-4 w-4 text-[#22C55E]" />
-                  <h2 className="font-mono text-xs font-medium tracking-wider text-[var(--text-primary)]">
-                    WAV 匯出（16-bit PCM）
-                  </h2>
-                </div>
-                <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                  PCM_S16LE
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2">
-                  <div className="font-mono text-[10px] text-[var(--text-muted)]">SAMPLE_RATE</div>
-                  <div className="mt-0.5 font-mono text-xs text-[var(--text-primary)]">
-                    {activeBuffer ? `${activeBuffer.sampleRate} Hz` : "--"}
-                  </div>
-                </div>
-                <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2">
-                  <div className="font-mono text-[10px] text-[var(--text-muted)]">CHANNELS</div>
-                  <div className="mt-0.5 font-mono text-xs text-[var(--text-primary)]">
-                    {activeBuffer
-                      ? activeBuffer.numberOfChannels === 1
-                        ? "1 (Mono)"
-                        : `${activeBuffer.numberOfChannels} (Stereo)`
-                      : "--"}
-                  </div>
-                </div>
-                <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2">
-                  <div className="font-mono text-[10px] text-[var(--text-muted)]">DURATION</div>
-                  <div className="mt-0.5 font-mono text-xs text-[var(--text-primary)]">
-                    {activeBuffer ? formatTime(activeBuffer.duration) : "--"}
-                  </div>
-                </div>
-                <div className="rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2">
-                  <div className="font-mono text-[10px] text-[var(--text-muted)]">EST_SIZE</div>
-                  <div className="mt-0.5 font-mono text-xs text-[#22C55E]">
-                    {activeBuffer ? formatBytes(estimateWavSize(activeBuffer)) : "--"}
-                  </div>
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] p-3.5">
+                <div className="text-[11px] text-[#A1A1AA]">原始音檔長度</div>
+                <div className="mt-1 font-mono text-base font-bold text-[#E4E4E7]">
+                  {audioMeta ? formatTime(audioMeta.duration, true) : "--:--.--"}
                 </div>
               </div>
-
-              <div className="mt-3.5 flex flex-col gap-2.5 sm:flex-row sm:items-center">
-                <div className="flex flex-1 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 font-mono text-xs focus-within:border-[#22C55E]">
-                  <input
-                    type="text"
-                    value={exportFilename}
-                    onChange={(e) => setExportFilename(e.target.value)}
-                    disabled={!activeBuffer}
-                    placeholder="output_filename"
-                    className="w-full bg-transparent text-[var(--text-primary)] focus:outline-none disabled:opacity-40"
-                  />
-                  <span className="ml-1 shrink-0 text-[var(--text-muted)]">.wav</span>
+              <div className="rounded-md border border-[#22C55E]/35 bg-[#09090B] p-3.5">
+                <div className="text-[11px] text-[#86EFAC]">有效循環長度</div>
+                <div className="mt-1 font-mono text-base font-bold text-[#22C55E]">
+                  {audioMeta ? formatTime(effDur, true) : "--:--.--"}
                 </div>
-
-                <button
-                  type="button"
-                  disabled={!activeBuffer}
-                  onClick={handleExportWav}
-                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md bg-[#22C55E] px-4 py-2 font-mono text-xs font-semibold text-[#052E16] transition-colors hover:bg-[#16A34A] disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>匯出 WAV</span>
-                </button>
               </div>
-            </section>
+            </div>
+
+            <div className="rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2 font-mono text-[11px] text-[#A1A1AA]">
+              {!audioMeta
+                ? "頭尾靜音偵測：尚未載入音檔"
+                : autoTrimEnabled
+                  ? `已略過開頭 ${trimmedHeadMs} ms、結尾 ${trimmedTailMs} ms 靜音（有效區間 ${formatTime(effStart, true)} – ${formatTime(effEnd, true)}）`
+                  : `Auto-Trim 已關閉，將使用完整音檔（偵測到頭 ${trimmedHeadMs} ms / 尾 ${trimmedTailMs} ms 靜音）`}
+            </div>
           </div>
-        </div>
+        </section>
+
+        {/* 5. 離線烘焙匯出 16-bit WAV 專區 */}
+        <section className="rounded-lg border border-[#27272A] bg-[#111113] p-5">
+          <div className="space-y-4">
+            <div>
+              <h2 className="flex items-center gap-2 text-sm font-bold text-[#FAFAFA] sm:text-base">
+                <span className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 text-[#22C55E]">
+                  <Download className="h-3.5 w-3.5" />
+                </span>
+                離線烘焙並匯出無縫 WAV（16-bit PCM）
+              </h2>
+              <p className="mt-1 text-xs text-[#A1A1AA]">
+                透過{" "}
+                <span className="font-mono text-[#D4D4D8]">
+                  OfflineAudioContext
+                </span>{" "}
+                將 Auto-Trim 區間與 Crossfade 重疊段離線烘焙至單一音軌，匯出標準
+                16-bit PCM WAV，在 Unity 或任意播放器勾選 Loop 即可 100% 無縫循環。
+              </p>
+            </div>
+
+            {/* 匯出預覽資訊 */}
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2.5">
+                <div className="text-[11px] text-[#A1A1AA]">烘焙後長度</div>
+                <div className="mt-0.5 font-mono text-sm font-bold text-[#22C55E]">
+                  {audioMeta ? formatTime(bakedDur, true) : "--:--.--"}
+                </div>
+              </div>
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2.5">
+                <div className="text-[11px] text-[#A1A1AA]">輸出格式</div>
+                <div className="mt-0.5 font-mono text-sm font-bold text-[#E4E4E7]">
+                  16-bit WAV
+                </div>
+              </div>
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2.5">
+                <div className="text-[11px] text-[#A1A1AA]">取樣率</div>
+                <div className="mt-0.5 font-mono text-sm font-bold text-[#E4E4E7]">
+                  {audioMeta ? `${audioMeta.sampleRate} Hz` : "-- Hz"}
+                </div>
+              </div>
+              <div className="rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2.5">
+                <div className="text-[11px] text-[#A1A1AA]">預估大小</div>
+                <div className="mt-0.5 font-mono text-sm font-bold text-[#F59E0B]">
+                  {audioMeta ? `${estimatedMB.toFixed(2)} MB` : "-- MB"}
+                </div>
+              </div>
+            </div>
+
+            {/* 下載按鈕與快捷鍵提示 */}
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={controlsDisabled || isExporting}
+                onClick={() => void bakeAndExportWav()}
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-md bg-[#22C55E] px-5 py-2.5 text-sm font-bold text-[#052E16] transition-colors hover:bg-[#16A34A] disabled:cursor-not-allowed disabled:bg-[#27272A] disabled:text-[#71717A] active:scale-[0.98] sm:w-auto"
+              >
+                {isExporting ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Download className="h-4 w-4" />
+                )}
+                <span>
+                  {isExporting
+                    ? "正在離線烘焙與編碼 WAV..."
+                    : "烘焙並下載無縫 WAV"}
+                </span>
+              </button>
+              <span className="text-[11px] text-[#A1A1AA]">
+                快捷鍵：
+                <kbd className="mx-1 rounded border border-[#27272A] bg-[#09090B] px-1.5 py-0.5 font-mono text-[#E4E4E7]">
+                  Space
+                </kbd>
+                播放 / 暫停
+              </span>
+            </div>
+          </div>
+        </section>
       </div>
     </ToolShell>
   );
