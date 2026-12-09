@@ -2,6 +2,8 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowLeftToLine,
+  ArrowRightToLine,
   Download,
   FastForward,
   Loader2,
@@ -9,9 +11,11 @@ import {
   Pause,
   Play,
   Rewind,
+  Scissors,
   SkipForward,
   Sparkles,
   Square,
+  Undo2,
   Upload,
   Volume2,
   AudioWaveform,
@@ -23,7 +27,17 @@ import { ToolShell } from "@/components/tools/ToolShell";
 // 類型定義與常數
 // ==========================================
 type FadeCurveType = "equal-power" | "linear";
+type ExportFormat = "wav" | "mp3";
+type Mp3Bitrate = 320 | 192;
 type ToastType = "info" | "success" | "error";
+
+interface TrimUndoSnapshot {
+  buffer: AudioBuffer;
+  detectedStartSec: number;
+  detectedEndSec: number;
+  trimStartSec: number;
+  trimEndSec: number;
+}
 
 interface ToastState {
   message: string;
@@ -45,6 +59,7 @@ type WindowWithWebkitAudio = Window & {
 };
 
 const SILENCE_THRESHOLD = 0.003; // 靜音振幅閾值 (約 -50dB)
+const MIN_SELECTION_SEC = 0.2; // 最短有效選區長度
 const LOOKAHEAD_SEC = 0.25; // 排程器提前預測秒數
 const SCHEDULER_INTERVAL_MS = 50;
 const CURVE_SAMPLES = 256;
@@ -253,8 +268,68 @@ export function encodeWav16Bit(buffer: AudioBuffer): Blob {
   return new Blob([arrayBuffer], { type: "audio/wav" });
 }
 
+function floatToInt16(floatData: Float32Array): Int16Array {
+  const len = floatData.length;
+  const int16 = new Int16Array(len);
+  for (let i = 0; i < len; i++) {
+    const s = Math.max(-1, Math.min(1, floatData[i]));
+    int16[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+  }
+  return int16;
+}
+
+async function encodeMp3FromBuffer(
+  buffer: AudioBuffer,
+  bitrate: Mp3Bitrate,
+  onProgress?: (percent: number) => void
+): Promise<Blob> {
+  const { Mp3Encoder } = await import("@breezystack/lamejs");
+  const numChannels = Math.min(2, Math.max(1, buffer.numberOfChannels));
+  const sampleRate = buffer.sampleRate;
+  const totalSamples = buffer.length;
+
+  const leftInt16 = floatToInt16(buffer.getChannelData(0));
+  const rightInt16 =
+    numChannels > 1 ? floatToInt16(buffer.getChannelData(1)) : undefined;
+
+  const encoder = new Mp3Encoder(numChannels, sampleRate, bitrate);
+  const chunkSize = 1152 * 16;
+  const mp3Parts: ArrayBuffer[] = [];
+
+  for (let i = 0; i < totalSamples; i += chunkSize) {
+    const end = Math.min(totalSamples, i + chunkSize);
+    const leftChunk = leftInt16.subarray(i, end);
+    const encoded =
+      numChannels > 1 && rightInt16
+        ? encoder.encodeBuffer(leftChunk, rightInt16.subarray(i, end))
+        : encoder.encodeBuffer(leftChunk);
+
+    if (encoded.length > 0) {
+      mp3Parts.push(new Uint8Array(encoded).buffer);
+    }
+
+    if (onProgress) {
+      const pct = Math.min(99, Math.round((end / totalSamples) * 100));
+      onProgress(pct);
+    }
+
+    // 定期讓出主執行緒以更新進度條與避免畫面卡頓
+    if ((i / chunkSize) % 4 === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  const flushed = encoder.flush();
+  if (flushed.length > 0) {
+    mp3Parts.push(new Uint8Array(flushed).buffer);
+  }
+
+  if (onProgress) onProgress(100);
+  return new Blob(mp3Parts, { type: "audio/mpeg" });
+}
+
 // ==========================================
-// 主元件：AudioEditor（無縫循環播放器 & WAV 離線烘焙）
+// 主元件：AudioEditor（無縫循環播放器 & WAV/MP3 離線烘焙）
 // ==========================================
 export function AudioEditor() {
   // React UI 狀態
@@ -280,7 +355,18 @@ export function AudioEditor() {
   const [fadeCurveType, setFadeCurveType] =
     useState<FadeCurveType>("equal-power");
   const [autoTrimEnabled, setAutoTrimEnabled] = useState(true);
+  const [trimStartSec, setTrimStartSec] = useState(0);
+  const [trimEndSec, setTrimEndSec] = useState(0);
+  const [draggingHandle, setDraggingHandle] = useState<"start" | "end" | null>(
+    null
+  );
+  const [undoCount, setUndoCount] = useState(0);
+
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("wav");
+  const [mp3Bitrate, setMp3Bitrate] = useState<Mp3Bitrate>(320);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [exportStatusText, setExportStatusText] = useState("");
 
   // 音訊資訊快照（供 React 渲染用）
   const [audioMeta, setAudioMeta] = useState<{
@@ -307,10 +393,16 @@ export function AudioEditor() {
 
   const detectedStartSecRef = useRef(0);
   const detectedEndSecRef = useRef(0);
+  const trimStartSecRef = useRef(0);
+  const trimEndSecRef = useRef(0);
   const autoTrimEnabledRef = useRef(true);
   const userCrossfadeSecRef = useRef(2.0);
   const fadeCurveTypeRef = useRef<FadeCurveType>("equal-power");
   const volumeRef = useRef(0.85);
+  const undoStackRef = useRef<TrimUndoSnapshot[]>([]);
+  const draggingHandleRef = useRef<"start" | "end" | null>(null);
+  const justDraggedHandleRef = useRef(false);
+  const suppressLiveSyncRef = useRef(false);
 
   const isPlayingRef = useRef(false);
   const pausedBufferOffsetRef = useRef(0);
@@ -325,15 +417,17 @@ export function AudioEditor() {
   // 輔助計算（讀取最新 Ref）
   // ==========================================
   const getEffectiveStart = useCallback(() => {
-    if (!audioBufferRef.current) return 0;
-    return autoTrimEnabledRef.current ? detectedStartSecRef.current : 0;
+    const buf = audioBufferRef.current;
+    if (!buf) return 0;
+    return Math.max(0, Math.min(trimStartSecRef.current, buf.duration));
   }, []);
 
   const getEffectiveEnd = useCallback(() => {
     const buf = audioBufferRef.current;
     if (!buf) return 0;
-    return autoTrimEnabledRef.current ? detectedEndSecRef.current : buf.duration;
-  }, []);
+    const rawEnd = trimEndSecRef.current > 0 ? trimEndSecRef.current : buf.duration;
+    return Math.max(getEffectiveStart() + 0.05, Math.min(rawEnd, buf.duration));
+  }, [getEffectiveStart]);
 
   const getEffectiveDuration = useCallback(() => {
     return Math.max(0.1, getEffectiveEnd() - getEffectiveStart());
@@ -422,12 +516,10 @@ export function AudioEditor() {
     const endX = (effEnd / dur) * width;
     const cfWidth = (cf / dur) * width;
 
-    // 1. 繪製被略過的頭尾靜音遮罩
-    if (autoTrimEnabledRef.current) {
-      ctx.fillStyle = "rgba(63, 63, 70, 0.38)";
-      if (startX > 0) ctx.fillRect(0, 0, startX, height);
-      if (endX < width) ctx.fillRect(endX, 0, width - endX, height);
-    }
+    // 1. 繪製裁切選區外（含頭尾靜音）的深灰遮罩
+    ctx.fillStyle = "rgba(63, 63, 70, 0.42)";
+    if (startX > 0.5) ctx.fillRect(0, 0, startX, height);
+    if (endX < width - 0.5) ctx.fillRect(endX, 0, width - endX, height);
 
     // 2. 繪製 Crossfade 重疊區間高亮
     if (cf > 0.01) {
@@ -464,7 +556,7 @@ export function AudioEditor() {
       const amp = peaks[i];
       const barH = Math.max(2 * dpr, amp * height * 0.86);
 
-      if (autoTrimEnabledRef.current && (t < effStart || t > effEnd)) {
+      if (t < effStart || t > effEnd) {
         ctx.fillStyle = "rgba(113, 113, 122, 0.35)";
       } else if (cf > 0.01 && t <= effStart + cf) {
         ctx.fillStyle = "rgba(134, 239, 172, 0.9)";
@@ -782,7 +874,15 @@ export function AudioEditor() {
   // 檔案載入、解碼與 8 秒範例音訊合成
   // ==========================================
   const applyDecodedBuffer = useCallback(
-    (decodedBuffer: AudioBuffer, displayName: string, baseName: string) => {
+    (
+      decodedBuffer: AudioBuffer,
+      displayName: string,
+      baseName: string,
+      options?: {
+        clearUndo?: boolean;
+        customTrim?: { startSec: number; endSec: number };
+      }
+    ) => {
       audioBufferRef.current = decodedBuffer;
       loadedFileBaseNameRef.current = baseName || "audio";
 
@@ -790,16 +890,37 @@ export function AudioEditor() {
       detectedStartSecRef.current = bounds.startSec;
       detectedEndSecRef.current = bounds.endSec;
 
+      const nextStart = options?.customTrim
+        ? options.customTrim.startSec
+        : autoTrimEnabledRef.current
+          ? bounds.startSec
+          : 0;
+      const nextEnd = options?.customTrim
+        ? options.customTrim.endSec
+        : autoTrimEnabledRef.current
+          ? bounds.endSec
+          : decodedBuffer.duration;
+
+      trimStartSecRef.current = nextStart;
+      trimEndSecRef.current = nextEnd;
+      suppressLiveSyncRef.current = true;
+      setTrimStartSec(nextStart);
+      setTrimEndSec(nextEnd);
+
+      if (options?.clearUndo !== false) {
+        undoStackRef.current = [];
+        setUndoCount(0);
+      }
+
       waveformPeaksRef.current = computeWaveformPeaks(decodedBuffer, 700);
-      const effStart = autoTrimEnabledRef.current ? bounds.startSec : 0;
-      pausedBufferOffsetRef.current = effStart;
+      pausedBufferOffsetRef.current = nextStart;
       loopCountRef.current = 0;
 
       setLoopCount(0);
       setHasAudio(true);
       setFileName(displayName);
       setFileStatus(
-        `載入完成 · ${decodedBuffer.sampleRate} Hz · ${decodedBuffer.numberOfChannels} 聲道 · 原始長度 ${formatTime(decodedBuffer.duration, true)}`
+        `載入完成 · ${decodedBuffer.sampleRate} Hz · ${decodedBuffer.numberOfChannels} 聲道 · 長度 ${formatTime(decodedBuffer.duration, true)}`
       );
       setAudioMeta({
         duration: decodedBuffer.duration,
@@ -809,7 +930,7 @@ export function AudioEditor() {
         detectedEndSec: bounds.endSec,
       });
 
-      updateCurrentTimeDom(effStart);
+      updateCurrentTimeDom(nextStart);
       requestAnimationFrame(() => {
         resizeCanvas();
       });
@@ -842,7 +963,7 @@ export function AudioEditor() {
 
         applyDecodedBuffer(decoded, file.name, baseName);
         showToast(
-          `「${file.name}」載入完成！可立即播放試聽或離線烘焙無縫 WAV。`,
+          `「${file.name}」載入完成！可立即播放試聽、裁切選區或離線烘焙 WAV / MP3。`,
           "success"
         );
       } catch (err) {
@@ -948,13 +1069,15 @@ export function AudioEditor() {
   }, [applyDecodedBuffer, showToast, stopPlayback]);
 
   // ==========================================
-  // OfflineAudioContext 離線烘焙與 16-bit WAV 匯出
+  // OfflineAudioContext 離線烘焙與 WAV / MP3 匯出
   // ==========================================
-  const bakeAndExportWav = useCallback(async () => {
+  const bakeAndExportAudio = useCallback(async () => {
     const audioBuffer = audioBufferRef.current;
     if (!audioBuffer || isExporting) return;
 
     setIsExporting(true);
+    setExportProgress(5);
+    setExportStatusText("正在透過 OfflineAudioContext 離線烘焙音軌...");
 
     try {
       const startTime = getEffectiveStart();
@@ -1024,10 +1147,31 @@ export function AudioEditor() {
       }
 
       const renderedBuffer = await offlineCtx.startRendering();
-      const wavBlob = encodeWav16Bit(renderedBuffer);
+      setExportProgress(25);
 
-      const downloadName = `${loadedFileBaseNameRef.current}_seamless_loop.wav`;
-      const url = URL.createObjectURL(wavBlob);
+      let outputBlob: Blob;
+      let downloadName: string;
+
+      if (exportFormat === "mp3") {
+        setExportStatusText(`正在編碼 MP3 (${mp3Bitrate}kbps)...`);
+        outputBlob = await encodeMp3FromBuffer(
+          renderedBuffer,
+          mp3Bitrate,
+          (pct) => {
+            const mapped = 25 + Math.round(pct * 0.75);
+            setExportProgress(mapped);
+            setExportStatusText(`正在編碼 MP3 (${mp3Bitrate}kbps) · ${pct}%`);
+          }
+        );
+        downloadName = `${loadedFileBaseNameRef.current}_seamless_loop_${mp3Bitrate}k.mp3`;
+      } else {
+        setExportStatusText("正在封裝 16-bit PCM WAV...");
+        outputBlob = encodeWav16Bit(renderedBuffer);
+        setExportProgress(100);
+        downloadName = `${loadedFileBaseNameRef.current}_seamless_loop.wav`;
+      }
+
+      const url = URL.createObjectURL(outputBlob);
       const a = document.createElement("a");
       a.href = url;
       a.download = downloadName;
@@ -1037,23 +1181,27 @@ export function AudioEditor() {
       setTimeout(() => URL.revokeObjectURL(url), 3000);
 
       showToast(
-        `已成功烘焙並下載「${downloadName}」，可直接匯入遊戲引擎或播放器無縫循環！`,
+        `已成功烘焙並下載「${downloadName}」（${(outputBlob.size / (1024 * 1024)).toFixed(2)} MB）！`,
         "success"
       );
     } catch (err) {
-      console.error("WAV 離線烘焙失敗:", err);
+      console.error("音訊離線烘焙匯出失敗:", err);
       showToast(
-        "離線烘焙 WAV 時發生錯誤，請確認音檔長度或瀏覽器記憶體是否足夠。",
+        `離線烘焙 ${exportFormat.toUpperCase()} 時發生錯誤，請確認音檔長度或瀏覽器記憶體是否足夠。`,
         "error"
       );
     } finally {
       setIsExporting(false);
+      setExportProgress(0);
+      setExportStatusText("");
     }
   }, [
+    exportFormat,
     getClampedCrossfade,
     getEffectiveEnd,
     getEffectiveStart,
     isExporting,
+    mp3Bitrate,
     showToast,
   ]);
 
@@ -1111,7 +1259,6 @@ export function AudioEditor() {
   const handleCrossfadeChange = (val: number) => {
     userCrossfadeSecRef.current = val;
     setUserCrossfadeSec(val);
-    drawWaveform();
   };
 
   const handleCurveChange = (curve: FadeCurveType) => {
@@ -1123,23 +1270,224 @@ export function AudioEditor() {
     autoTrimEnabledRef.current = checked;
     setAutoTrimEnabled(checked);
 
-    if (isPlayingRef.current) {
-      startPlayback(getCurrentPrimaryBufferTime());
-    } else if (audioBufferRef.current) {
-      const effStart = checked ? detectedStartSecRef.current : 0;
-      const effEnd = checked
-        ? detectedEndSecRef.current
-        : audioBufferRef.current.duration;
-      pausedBufferOffsetRef.current = Math.max(
-        effStart,
-        Math.min(pausedBufferOffsetRef.current, effEnd)
-      );
-      updateCurrentTimeDom(pausedBufferOffsetRef.current);
-      drawWaveform();
+    const buf = audioBufferRef.current;
+    if (buf) {
+      const nextStart = checked ? detectedStartSecRef.current : 0;
+      const nextEnd = checked ? detectedEndSecRef.current : buf.duration;
+      trimStartSecRef.current = nextStart;
+      trimEndSecRef.current = nextEnd;
+      setTrimStartSec(nextStart);
+      setTrimEndSec(nextEnd);
     }
   };
 
+  // 手動設定起點 / 終點（使用當前播放頭位置）
+  const handleSetTrimStart = useCallback(() => {
+    const buf = audioBufferRef.current;
+    if (!buf) return;
+    const current = getCurrentPrimaryBufferTime();
+    const maxStart = Math.max(0, trimEndSecRef.current - MIN_SELECTION_SEC);
+    const nextStart = Math.max(0, Math.min(current, maxStart));
+    trimStartSecRef.current = nextStart;
+    setTrimStartSec(nextStart);
+    showToast(`已將起點設為 ${formatTime(nextStart, true)}`, "info");
+  }, [getCurrentPrimaryBufferTime, showToast]);
+
+  const handleSetTrimEnd = useCallback(() => {
+    const buf = audioBufferRef.current;
+    if (!buf) return;
+    const current = getCurrentPrimaryBufferTime();
+    const minEnd = Math.min(
+      buf.duration,
+      trimStartSecRef.current + MIN_SELECTION_SEC
+    );
+    const nextEnd = Math.max(minEnd, Math.min(current, buf.duration));
+    trimEndSecRef.current = nextEnd;
+    setTrimEndSec(nextEnd);
+    showToast(`已將終點設為 ${formatTime(nextEnd, true)}`, "info");
+  }, [getCurrentPrimaryBufferTime, showToast]);
+
+  // 實際裁剪保留選區（Trim AudioBuffer，支援 Undo）
+  const handleTrimBuffer = useCallback(() => {
+    const buf = audioBufferRef.current;
+    if (!buf) return;
+
+    const startSec = getEffectiveStart();
+    const endSec = getEffectiveEnd();
+    if (endSec - startSec < MIN_SELECTION_SEC) {
+      showToast("選取區間過短，無法進行裁剪。", "error");
+      return;
+    }
+
+    const sampleRate = buf.sampleRate;
+    const startFrame = Math.max(0, Math.floor(startSec * sampleRate));
+    const endFrame = Math.min(buf.length, Math.ceil(endSec * sampleRate));
+    const frameCount = endFrame - startFrame;
+
+    if (frameCount <= 0 || (startFrame === 0 && endFrame === buf.length)) {
+      showToast("目前選取範圍已是完整音訊，無需裁剪。", "info");
+      return;
+    }
+
+    const wasPlaying = isPlayingRef.current;
+    if (wasPlaying) {
+      clearAllVoices();
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+    }
+
+    // 儲存復原快照
+    undoStackRef.current.push({
+      buffer: buf,
+      detectedStartSec: detectedStartSecRef.current,
+      detectedEndSec: detectedEndSecRef.current,
+      trimStartSec: startSec,
+      trimEndSec: endSec,
+    });
+    setUndoCount(undoStackRef.current.length);
+
+    const ctx = ensureAudioContext();
+    const trimmed = ctx.createBuffer(
+      buf.numberOfChannels,
+      frameCount,
+      sampleRate
+    );
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const srcData = buf.getChannelData(c);
+      const dstData = trimmed.getChannelData(c);
+      dstData.set(srcData.subarray(startFrame, endFrame));
+    }
+
+    applyDecodedBuffer(trimmed, fileName, loadedFileBaseNameRef.current, {
+      clearUndo: false,
+      customTrim: { startSec: 0, endSec: trimmed.duration },
+    });
+
+    if (wasPlaying) {
+      startPlayback(0);
+    }
+
+    showToast(
+      `已裁剪保留選區（長度 ${formatTime(trimmed.duration, true)}），可點擊「復原」還原至裁切前狀態。`,
+      "success"
+    );
+  }, [
+    applyDecodedBuffer,
+    clearAllVoices,
+    ensureAudioContext,
+    fileName,
+    getEffectiveEnd,
+    getEffectiveStart,
+    showToast,
+    startPlayback,
+  ]);
+
+  // 復原裁剪（Undo）
+  const handleUndoTrim = useCallback(() => {
+    const snapshot = undoStackRef.current.pop();
+    if (!snapshot) return;
+    setUndoCount(undoStackRef.current.length);
+
+    const wasPlaying = isPlayingRef.current;
+    if (wasPlaying) {
+      clearAllVoices();
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+    }
+
+    applyDecodedBuffer(
+      snapshot.buffer,
+      fileName,
+      loadedFileBaseNameRef.current,
+      {
+        clearUndo: false,
+        customTrim: {
+          startSec: snapshot.trimStartSec,
+          endSec: snapshot.trimEndSec,
+        },
+      }
+    );
+
+    if (wasPlaying) {
+      startPlayback(snapshot.trimStartSec);
+    }
+
+    showToast("已復原至裁切前的音訊狀態。", "info");
+  }, [
+    applyDecodedBuffer,
+    clearAllVoices,
+    fileName,
+    showToast,
+    startPlayback,
+  ]);
+
+  // 波形裁切拉桿拖曳事件（不影響空白處點擊跳轉）
+  const updateTrimFromClientX = useCallback(
+    (handle: "start" | "end", clientX: number) => {
+      const buffer = audioBufferRef.current;
+      const container = waveformContainerRef.current;
+      if (!buffer || !container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const sec = ratio * buffer.duration;
+
+      if (handle === "start") {
+        const clamped = Math.max(
+          0,
+          Math.min(sec, trimEndSecRef.current - MIN_SELECTION_SEC)
+        );
+        trimStartSecRef.current = clamped;
+        setTrimStartSec(clamped);
+      } else {
+        const clamped = Math.max(
+          trimStartSecRef.current + MIN_SELECTION_SEC,
+          Math.min(sec, buffer.duration)
+        );
+        trimEndSecRef.current = clamped;
+        setTrimEndSec(clamped);
+      }
+    },
+    []
+  );
+
+  const handleTrimHandlePointerDown = (
+    handle: "start" | "end",
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    draggingHandleRef.current = handle;
+    justDraggedHandleRef.current = true;
+    setDraggingHandle(handle);
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleTrimHandlePointerMove = (
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    const handle = draggingHandleRef.current;
+    if (!handle) return;
+    e.stopPropagation();
+    updateTrimFromClientX(handle, e.clientX);
+  };
+
+  const handleTrimHandlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingHandleRef.current) return;
+    e.stopPropagation();
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    draggingHandleRef.current = null;
+    setDraggingHandle(null);
+    setTimeout(() => {
+      justDraggedHandleRef.current = false;
+    }, 0);
+  };
+
   const handleWaveformClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (justDraggedHandleRef.current || draggingHandleRef.current) return;
     const buffer = audioBufferRef.current;
     const container = waveformContainerRef.current;
     if (!buffer || !container) return;
@@ -1150,6 +1498,49 @@ export function AudioEditor() {
     );
     seekTo(ratio * buffer.duration);
   };
+
+  // ==========================================
+  // 參數變動即時同步（正在播放時立即重新排程並重繪波形）
+  // ==========================================
+  useEffect(() => {
+    userCrossfadeSecRef.current = userCrossfadeSec;
+    fadeCurveTypeRef.current = fadeCurveType;
+    autoTrimEnabledRef.current = autoTrimEnabled;
+    trimStartSecRef.current = trimStartSec;
+    trimEndSecRef.current = trimEndSec;
+
+    if (!audioBufferRef.current) return;
+    if (suppressLiveSyncRef.current) {
+      suppressLiveSyncRef.current = false;
+      drawWaveform();
+      return;
+    }
+
+    if (isPlayingRef.current) {
+      startPlayback(getCurrentPrimaryBufferTime());
+    } else {
+      const curEffStart = getEffectiveStart();
+      const curEffEnd = getEffectiveEnd();
+      pausedBufferOffsetRef.current = Math.max(
+        curEffStart,
+        Math.min(pausedBufferOffsetRef.current, curEffEnd)
+      );
+      updateCurrentTimeDom(pausedBufferOffsetRef.current);
+    }
+    drawWaveform();
+  }, [
+    userCrossfadeSec,
+    fadeCurveType,
+    autoTrimEnabled,
+    trimStartSec,
+    trimEndSec,
+    drawWaveform,
+    getCurrentPrimaryBufferTime,
+    getEffectiveEnd,
+    getEffectiveStart,
+    startPlayback,
+    updateCurrentTimeDom,
+  ]);
 
   // ==========================================
   // 全域事件：Drag & Drop、Space 快捷鍵、ResizeObserver、卸載清理
@@ -1256,16 +1647,26 @@ export function AudioEditor() {
   // 衍生顯示數值
   // ==========================================
   const effStart = audioMeta
-    ? autoTrimEnabled
-      ? audioMeta.detectedStartSec
-      : 0
+    ? Math.max(0, Math.min(trimStartSec, audioMeta.duration))
     : 0;
   const effEnd = audioMeta
-    ? autoTrimEnabled
-      ? audioMeta.detectedEndSec
-      : audioMeta.duration
+    ? Math.max(
+        effStart + 0.05,
+        Math.min(
+          trimEndSec > 0 ? trimEndSec : audioMeta.duration,
+          audioMeta.duration
+        )
+      )
     : 0;
   const effDur = audioMeta ? Math.max(0.1, effEnd - effStart) : 0;
+  const startPct =
+    audioMeta && audioMeta.duration > 0
+      ? (effStart / audioMeta.duration) * 100
+      : 0;
+  const endPct =
+    audioMeta && audioMeta.duration > 0
+      ? (effEnd / audioMeta.duration) * 100
+      : 100;
   const maxCrossfade = audioMeta
     ? Math.min(10, Math.floor(effDur * 0.4 * 10) / 10)
     : 10;
@@ -1283,12 +1684,17 @@ export function AudioEditor() {
 
   const bakedDur = audioMeta ? Math.max(0.05, effDur - clampedCrossfade) : 0;
   const estimatedMB = audioMeta
-    ? (44 +
-        Math.round(bakedDur * audioMeta.sampleRate) *
-          audioMeta.numberOfChannels *
-          2) /
-      (1024 * 1024)
+    ? exportFormat === "wav"
+      ? (44 +
+          Math.round(bakedDur * audioMeta.sampleRate) *
+            audioMeta.numberOfChannels *
+            2) /
+        (1024 * 1024)
+      : (bakedDur * ((mp3Bitrate * 1000) / 8) + 4096) / (1024 * 1024)
     : 0;
+
+  const isSelectionCropped =
+    !!audioMeta && (effStart > 0.01 || effEnd < audioMeta.duration - 0.01);
 
   const controlsDisabled = !hasAudio || isDecoding;
 
@@ -1296,7 +1702,7 @@ export function AudioEditor() {
     <ToolShell
       category="音頻"
       title="無縫循環音頻工具"
-      description="Web Audio API 雙軌排程交叉淡入淡出試聽、自動略過頭尾靜音與 OfflineAudioContext 16-bit WAV 離線烘焙。"
+      description="Web Audio API 雙軌排程交叉淡入淡出試聽、互動波形手動裁切與 OfflineAudioContext WAV / MP3 離線烘焙。"
       headerRight={
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {hasAudio && (
@@ -1363,7 +1769,7 @@ export function AudioEditor() {
       <input
         ref={fileInputRef}
         type="file"
-        accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac,.webm"
+        accept=".mp3,.wav,audio/mpeg,audio/wav,audio/*"
         onChange={handleFileInputChange}
         className="sr-only"
       />
@@ -1536,21 +1942,171 @@ export function AudioEditor() {
             </div>
           </div>
 
-          {/* Canvas 容器 */}
+          {/* Canvas 容器與雙向裁切拉桿 */}
           <div
             ref={waveformContainerRef}
             onClick={handleWaveformClick}
             className="relative h-40 w-full cursor-pointer select-none overflow-hidden rounded-md border border-[#27272A] bg-[#09090B] sm:h-48"
           >
             <canvas ref={waveformCanvasRef} className="block h-full w-full" />
+
+            {/* 左側起點裁切拉桿 (Start Handle) */}
+            {hasAudio && audioMeta && (
+              <>
+                <div
+                  role="slider"
+                  aria-label="裁切起點"
+                  aria-valuemin={0}
+                  aria-valuemax={Number(audioMeta.duration.toFixed(2))}
+                  aria-valuenow={Number(effStart.toFixed(2))}
+                  tabIndex={0}
+                  style={{ left: `${startPct}%` }}
+                  onClick={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => handleTrimHandlePointerDown("start", e)}
+                  onPointerMove={handleTrimHandlePointerMove}
+                  onPointerUp={handleTrimHandlePointerUp}
+                  onPointerCancel={handleTrimHandlePointerUp}
+                  className="group absolute inset-y-0 z-20 -ml-2.5 flex w-5 cursor-ew-resize touch-none items-start justify-center"
+                  title={`拖曳調整起點（${formatTime(effStart, true)}）`}
+                >
+                  <div
+                    className={`h-full w-[2px] transition-colors ${
+                      draggingHandle === "start"
+                        ? "bg-[#4ADE80] shadow-[0_0_10px_rgba(74,222,128,0.85)]"
+                        : "bg-[#22C55E] group-hover:bg-[#4ADE80]"
+                    }`}
+                  />
+                  <div
+                    className={`absolute top-0 left-1/2 -translate-x-1/2 rounded-b px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-[#052E16] shadow transition-transform ${
+                      draggingHandle === "start"
+                        ? "scale-110 bg-[#4ADE80]"
+                        : "bg-[#22C55E] group-hover:bg-[#4ADE80]"
+                    }`}
+                  >
+                    IN
+                  </div>
+                </div>
+
+                {/* 右側終點裁切拉桿 (End Handle) */}
+                <div
+                  role="slider"
+                  aria-label="裁切終點"
+                  aria-valuemin={0}
+                  aria-valuemax={Number(audioMeta.duration.toFixed(2))}
+                  aria-valuenow={Number(effEnd.toFixed(2))}
+                  tabIndex={0}
+                  style={{ left: `${endPct}%` }}
+                  onClick={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => handleTrimHandlePointerDown("end", e)}
+                  onPointerMove={handleTrimHandlePointerMove}
+                  onPointerUp={handleTrimHandlePointerUp}
+                  onPointerCancel={handleTrimHandlePointerUp}
+                  className="group absolute inset-y-0 z-20 -ml-2.5 flex w-5 cursor-ew-resize touch-none items-start justify-center"
+                  title={`拖曳調整終點（${formatTime(effEnd, true)}）`}
+                >
+                  <div
+                    className={`h-full w-[2px] transition-colors ${
+                      draggingHandle === "end"
+                        ? "bg-[#4ADE80] shadow-[0_0_10px_rgba(74,222,128,0.85)]"
+                        : "bg-[#22C55E] group-hover:bg-[#4ADE80]"
+                    }`}
+                  />
+                  <div
+                    className={`absolute top-0 left-1/2 -translate-x-1/2 rounded-b px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-[#052E16] shadow transition-transform ${
+                      draggingHandle === "end"
+                        ? "scale-110 bg-[#4ADE80]"
+                        : "bg-[#22C55E] group-hover:bg-[#4ADE80]"
+                    }`}
+                  >
+                    OUT
+                  </div>
+                </div>
+              </>
+            )}
+
             {!hasAudio && (
               <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4 text-center text-[#71717A]">
                 <AudioWaveform className="mb-2 h-8 w-8 opacity-40" />
                 <span className="text-xs sm:text-sm">
-                  載入音訊後將顯示完整波形，點擊任意位置即可跳轉進度
+                  載入音訊後將顯示完整波形，點擊任意位置即可跳轉進度，拖曳左右綠桿可裁切區間
                 </span>
               </div>
             )}
+          </div>
+
+          {/* 手動裁切時間顯示與操作按鈕列 */}
+          <div className="mt-3 flex flex-col gap-2.5 rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs">
+              <span className="text-[#A1A1AA]">
+                起點：
+                <span className="font-semibold text-[#86EFAC]">
+                  {audioMeta ? formatTime(effStart, true) : "--:--.--"}
+                </span>
+              </span>
+              <span className="text-[#A1A1AA]">
+                終點：
+                <span className="font-semibold text-[#86EFAC]">
+                  {audioMeta ? formatTime(effEnd, true) : "--:--.--"}
+                </span>
+              </span>
+              <span className="text-[#A1A1AA]">
+                選區長度：
+                <span className="font-semibold text-[#FAFAFA]">
+                  {audioMeta ? formatTime(effDur, true) : "--:--.--"}
+                </span>
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={controlsDisabled}
+                onClick={handleSetTrimStart}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs font-medium text-[#E4E4E7] transition-colors hover:border-[#22C55E]/50 hover:text-[#86EFAC] disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.98]"
+                title="將目前播放頭位置設為裁切起點"
+              >
+                <ArrowRightToLine className="h-3.5 w-3.5 text-[#22C55E]" />
+                設為起點
+              </button>
+
+              <button
+                type="button"
+                disabled={controlsDisabled}
+                onClick={handleSetTrimEnd}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs font-medium text-[#E4E4E7] transition-colors hover:border-[#22C55E]/50 hover:text-[#86EFAC] disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.98]"
+                title="將目前播放頭位置設為裁切終點"
+              >
+                <ArrowLeftToLine className="h-3.5 w-3.5 text-[#22C55E]" />
+                設為終點
+              </button>
+
+              <button
+                type="button"
+                disabled={controlsDisabled || !isSelectionCropped}
+                onClick={handleTrimBuffer}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/15 px-3 py-1.5 text-xs font-semibold text-[#86EFAC] transition-colors hover:bg-[#22C55E]/25 disabled:cursor-not-allowed disabled:border-[#27272A] disabled:bg-[#18181B] disabled:text-[#71717A] active:scale-[0.98]"
+                title="將 AudioBuffer 實際裁剪為選取片段"
+              >
+                <Scissors className="h-3.5 w-3.5" />
+                裁剪保留選區（Trim）
+              </button>
+
+              <button
+                type="button"
+                disabled={controlsDisabled || undoCount === 0}
+                onClick={handleUndoTrim}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-1.5 text-xs font-medium text-[#E4E4E7] transition-colors hover:border-[#52525B] hover:bg-[#27272A]/60 disabled:cursor-not-allowed disabled:opacity-40 active:scale-[0.98]"
+                title="還原至裁切前的音訊"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                復原（Undo）
+                {undoCount > 0 && (
+                  <span className="rounded bg-[#27272A] px-1 font-mono text-[10px] text-[#A1A1AA]">
+                    {undoCount}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
 
           {/* 圖例說明 */}
@@ -1558,7 +2114,7 @@ export function AudioEditor() {
             <div className="flex flex-wrap items-center gap-4">
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-sm border border-[#52525B] bg-[#3F3F46]/60" />
-                已略過頭尾靜音
+                裁切區間外 / 已略過靜音
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-sm border border-[#22C55E]/60 bg-[#22C55E]/25" />
@@ -1566,14 +2122,16 @@ export function AudioEditor() {
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-0.5 bg-[#22C55E]" />
-                主播放頭 / 淡入軌
+                主播放頭 / 裁切拉桿
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-0.5 bg-[#F59E0B]" />
                 淡出軌播放頭
               </span>
             </div>
-            <span className="text-[#71717A]">提示：點擊波形可即時跳轉</span>
+            <span className="text-[#71717A]">
+              提示：拖曳 IN / OUT 綠桿裁切，點擊空白波形即時跳轉
+            </span>
           </div>
         </section>
 
@@ -1668,7 +2226,7 @@ export function AudioEditor() {
                   Crossfade 交叉淡入淡出時間
                 </h2>
                 <p className="mt-0.5 text-xs text-[#A1A1AA]">
-                  調整頭尾重疊秒數，即時套用於下一次循環銜接
+                  調整頭尾重疊秒數，播放中變動將即時套用並重繪波形
                 </p>
               </div>
               <span className="shrink-0 rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 px-3 py-1 font-mono text-sm font-bold text-[#22C55E]">
@@ -1803,24 +2361,112 @@ export function AudioEditor() {
           </div>
         </section>
 
-        {/* 5. 離線烘焙匯出 16-bit WAV 專區 */}
+        {/* 5. 離線烘焙匯出 WAV / MP3 專區 */}
         <section className="rounded-lg border border-[#27272A] bg-[#111113] p-5">
           <div className="space-y-4">
-            <div>
-              <h2 className="flex items-center gap-2 text-sm font-bold text-[#FAFAFA] sm:text-base">
-                <span className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 text-[#22C55E]">
-                  <Download className="h-3.5 w-3.5" />
-                </span>
-                離線烘焙並匯出無縫 WAV（16-bit PCM）
-              </h2>
-              <p className="mt-1 text-xs text-[#A1A1AA]">
-                透過{" "}
-                <span className="font-mono text-[#D4D4D8]">
-                  OfflineAudioContext
-                </span>{" "}
-                將 Auto-Trim 區間與 Crossfade 重疊段離線烘焙至單一音軌，匯出標準
-                16-bit PCM WAV，在 Unity 或任意播放器勾選 Loop 即可 100% 無縫循環。
-              </p>
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+              <div>
+                <h2 className="flex items-center gap-2 text-sm font-bold text-[#FAFAFA] sm:text-base">
+                  <span className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[#22C55E]/40 bg-[#22C55E]/10 text-[#22C55E]">
+                    <Download className="h-3.5 w-3.5" />
+                  </span>
+                  離線烘焙並匯出無縫音訊（WAV / MP3）
+                </h2>
+                <p className="mt-1 text-xs text-[#A1A1AA]">
+                  透過{" "}
+                  <span className="font-mono text-[#D4D4D8]">
+                    OfflineAudioContext
+                  </span>{" "}
+                  將選取區間與 Crossfade 重疊段離線烘焙至單一音軌，支援無損{" "}
+                  <span className="font-mono text-[#D4D4D8]">
+                    16-bit PCM WAV
+                  </span>{" "}
+                  或輕量{" "}
+                  <span className="font-mono text-[#D4D4D8]">
+                    MP3 (320 / 192 kbps)
+                  </span>{" "}
+                  雙格式匯出。
+                </p>
+              </div>
+            </div>
+
+            {/* 匯出格式切換器 */}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <button
+                type="button"
+                disabled={isExporting}
+                onClick={() => setExportFormat("wav")}
+                className={`cursor-pointer rounded-md border px-3.5 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  exportFormat === "wav"
+                    ? "border-[#22C55E]/60 bg-[#22C55E]/10"
+                    : "border-[#27272A] bg-[#09090B] hover:border-[#52525B]"
+                }`}
+              >
+                <div
+                  className={`font-mono text-xs font-bold ${
+                    exportFormat === "wav" ? "text-[#86EFAC]" : "text-[#E4E4E7]"
+                  }`}
+                >
+                  WAV (16-bit PCM)
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#A1A1AA]">
+                  無損採樣精準，最適合遊戲引擎無縫循環
+                </div>
+              </button>
+
+              <button
+                type="button"
+                disabled={isExporting}
+                onClick={() => {
+                  setExportFormat("mp3");
+                  setMp3Bitrate(320);
+                }}
+                className={`cursor-pointer rounded-md border px-3.5 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  exportFormat === "mp3" && mp3Bitrate === 320
+                    ? "border-[#22C55E]/60 bg-[#22C55E]/10"
+                    : "border-[#27272A] bg-[#09090B] hover:border-[#52525B]"
+                }`}
+              >
+                <div
+                  className={`font-mono text-xs font-bold ${
+                    exportFormat === "mp3" && mp3Bitrate === 320
+                      ? "text-[#86EFAC]"
+                      : "text-[#E4E4E7]"
+                  }`}
+                >
+                  MP3 (320kbps)
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#A1A1AA]">
+                  高音質壓縮，兼顧音色與較小檔案體積
+                </div>
+              </button>
+
+              <button
+                type="button"
+                disabled={isExporting}
+                onClick={() => {
+                  setExportFormat("mp3");
+                  setMp3Bitrate(192);
+                }}
+                className={`cursor-pointer rounded-md border px-3.5 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  exportFormat === "mp3" && mp3Bitrate === 192
+                    ? "border-[#22C55E]/60 bg-[#22C55E]/10"
+                    : "border-[#27272A] bg-[#09090B] hover:border-[#52525B]"
+                }`}
+              >
+                <div
+                  className={`font-mono text-xs font-bold ${
+                    exportFormat === "mp3" && mp3Bitrate === 192
+                      ? "text-[#86EFAC]"
+                      : "text-[#E4E4E7]"
+                  }`}
+                >
+                  MP3 (192kbps)
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#A1A1AA]">
+                  輕量壓縮，適合網頁背景音樂與快速分享
+                </div>
+              </button>
             </div>
 
             {/* 匯出預覽資訊 */}
@@ -1834,7 +2480,9 @@ export function AudioEditor() {
               <div className="rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2.5">
                 <div className="text-[11px] text-[#A1A1AA]">輸出格式</div>
                 <div className="mt-0.5 font-mono text-sm font-bold text-[#E4E4E7]">
-                  16-bit WAV
+                  {exportFormat === "wav"
+                    ? "16-bit WAV"
+                    : `MP3 ${mp3Bitrate}kbps`}
                 </div>
               </div>
               <div className="rounded-md border border-[#27272A] bg-[#09090B] px-3 py-2.5">
@@ -1851,12 +2499,28 @@ export function AudioEditor() {
               </div>
             </div>
 
+            {/* 離線烘焙與編碼進度條 */}
+            {isExporting && (
+              <div className="rounded-md border border-[#22C55E]/30 bg-[#09090B] p-3">
+                <div className="mb-1.5 flex items-center justify-between text-xs text-[#86EFAC]">
+                  <span>{exportStatusText || "正在處理音訊..."}</span>
+                  <span className="font-mono font-bold">{exportProgress}%</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#27272A]">
+                  <div
+                    className="h-full rounded-full bg-[#22C55E] transition-all duration-150"
+                    style={{ width: `${exportProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             {/* 下載按鈕與快捷鍵提示 */}
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
                 disabled={controlsDisabled || isExporting}
-                onClick={() => void bakeAndExportWav()}
+                onClick={() => void bakeAndExportAudio()}
                 className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-md bg-[#22C55E] px-5 py-2.5 text-sm font-bold text-[#052E16] transition-colors hover:bg-[#16A34A] disabled:cursor-not-allowed disabled:bg-[#27272A] disabled:text-[#71717A] active:scale-[0.98] sm:w-auto"
               >
                 {isExporting ? (
@@ -1866,8 +2530,12 @@ export function AudioEditor() {
                 )}
                 <span>
                   {isExporting
-                    ? "正在離線烘焙與編碼 WAV..."
-                    : "烘焙並下載無縫 WAV"}
+                    ? exportFormat === "mp3"
+                      ? `正在編碼 MP3 (${exportProgress}%)...`
+                      : "正在離線烘焙與編碼 WAV..."
+                    : exportFormat === "mp3"
+                      ? `烘焙並下載 MP3 (${mp3Bitrate}kbps)`
+                      : "烘焙並下載無縫 WAV"}
                 </span>
               </button>
               <span className="text-[11px] text-[#A1A1AA]">
