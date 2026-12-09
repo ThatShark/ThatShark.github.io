@@ -8,12 +8,15 @@ import {
   CheckCircle2,
   Combine,
   Download,
+  FastForward,
   FileAudio,
   Pause,
   Play,
   Repeat,
+  Rewind,
   RotateCcw,
   Scissors,
+  SkipForward,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -424,137 +427,6 @@ export function encodeWav(buffer: AudioBuffer): Blob {
   }
 
   return new Blob([arrayBuffer], { type: "audio/wav" });
-}
-
-interface CrossfadeCurveDiagramProps {
-  mode: CurveMode;
-}
-
-function CrossfadeCurveDiagram({ mode }: CrossfadeCurveDiagramProps) {
-  const width = 220;
-  const height = 78;
-  const padX = 12;
-  const padY = 10;
-  const plotW = width - padX * 2;
-  const plotH = height - padY * 2;
-  const steps = 48;
-
-  const { pathOut, pathIn, pathRms } = useMemo(() => {
-    const outPts: string[] = [];
-    const inPts: string[] = [];
-    const rmsPts: string[] = [];
-
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      const gOut = fadeOutGain(t, mode);
-      const gIn = fadeInGain(t, mode);
-      const rms = Math.sqrt(gOut * gOut + gIn * gIn);
-
-      const x = padX + t * plotW;
-      const yOut = padY + (1 - gOut) * plotH;
-      const yIn = padY + (1 - gIn) * plotH;
-      const yRms = padY + (1 - rms) * plotH;
-
-      const cmd = i === 0 ? "M" : "L";
-      outPts.push(`${cmd}${x.toFixed(1)},${yOut.toFixed(1)}`);
-      inPts.push(`${cmd}${x.toFixed(1)},${yIn.toFixed(1)}`);
-      rmsPts.push(`${cmd}${x.toFixed(1)},${yRms.toFixed(1)}`);
-    }
-
-    return {
-      pathOut: outPts.join(" "),
-      pathIn: inPts.join(" "),
-      pathRms: rmsPts.join(" "),
-    };
-  }, [mode, plotH, plotW]);
-
-  return (
-    <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5">
-      <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] text-[var(--text-muted)]">
-        <span>增益曲線 · {mode === "equal-power" ? "等功率 Sin/Cos" : "線性"}</span>
-        <div className="flex items-center gap-2.5">
-          <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B]" />A OUT
-          </span>
-          <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E]" />B IN
-          </span>
-          <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#71717A]" />RMS
-          </span>
-        </div>
-      </div>
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        className="h-[78px] w-full"
-        role="img"
-        aria-label={
-          mode === "equal-power"
-            ? "Sin/Cos 等功率交叉淡化曲線圖"
-            : "線性交叉淡化曲線圖"
-        }
-      >
-        {/* Grid lines */}
-        <line
-          x1={padX}
-          y1={padY}
-          x2={width - padX}
-          y2={padY}
-          stroke="#27272A"
-          strokeWidth="1"
-        />
-        <line
-          x1={padX}
-          y1={padY + plotH * 0.5}
-          x2={width - padX}
-          y2={padY + plotH * 0.5}
-          stroke="#27272A"
-          strokeDasharray="3 3"
-          strokeWidth="1"
-        />
-        <line
-          x1={padX}
-          y1={height - padY}
-          x2={width - padX}
-          y2={height - padY}
-          stroke="#27272A"
-          strokeWidth="1"
-        />
-        <line
-          x1={padX + plotW * 0.5}
-          y1={padY}
-          x2={padX + plotW * 0.5}
-          y2={height - padY}
-          stroke="#27272A"
-          strokeDasharray="3 3"
-          strokeWidth="1"
-        />
-
-        {/* RMS Power reference */}
-        <path
-          d={pathRms}
-          fill="none"
-          stroke="#71717A"
-          strokeWidth="1.25"
-          strokeDasharray="2 3"
-        />
-        {/* Clip A Fade Out */}
-        <path
-          d={pathOut}
-          fill="none"
-          stroke="#F59E0B"
-          strokeWidth="1.75"
-        />
-        {/* Clip B Fade In */}
-        <path
-          d={pathIn}
-          fill="none"
-          stroke="#22C55E"
-          strokeWidth="1.75"
-        />
-      </svg>
-    </div>
-  );
 }
 
 export function AudioEditor() {
@@ -997,6 +869,7 @@ export function AudioEditor() {
           rangeEnd: safeEnd,
           loop: loopEnabled,
         };
+        setPlayheadSec(offset);
         setIsPlaying(true);
 
         source.onended = () => {
@@ -1059,6 +932,48 @@ export function AudioEditor() {
   const handleStop = useCallback(() => {
     stopPlaybackInternal(true);
   }, [stopPlaybackInternal]);
+
+  const getCurrentPlayhead = useCallback((): number => {
+    if (isPlaying && audioCtxRef.current && sourceNodeRef.current) {
+      const p = playbackRef.current;
+      const elapsed = audioCtxRef.current.currentTime - p.ctxStartTime;
+      const segLen = p.rangeEnd - p.rangeStart;
+      if (p.loop && segLen > 0) {
+        const rel = ((p.offsetSec - p.rangeStart) + elapsed) % segLen;
+        return p.rangeStart + rel;
+      }
+      return Math.min(p.rangeEnd, p.offsetSec + elapsed);
+    }
+    return playheadSec;
+  }, [isPlaying, playheadSec]);
+
+  const handleSeekRelative = useCallback(
+    (deltaSec: number) => {
+      if (!activeBuffer) return;
+      const current = getCurrentPlayhead();
+      const target = Math.max(0, Math.min(activeBuffer.duration, current + deltaSec));
+      setPlayheadSec(target);
+      if (isPlaying) {
+        if (target >= activeBuffer.duration - 0.005 && !loopEnabled) {
+          stopPlaybackInternal(false);
+          setPlayheadSec(activeBuffer.duration);
+        } else {
+          void startPlayback(0, activeBuffer.duration, target);
+        }
+      }
+    },
+    [activeBuffer, getCurrentPlayhead, isPlaying, loopEnabled, startPlayback, stopPlaybackInternal]
+  );
+
+  const handlePlayLast5Seconds = useCallback(() => {
+    if (!activeBuffer) return;
+    const hasSelection = selectionEnd > selectionStart + 0.005;
+    const rangeStart = hasSelection ? selectionStart : 0;
+    const rangeEnd = hasSelection ? selectionEnd : activeBuffer.duration;
+    const startAt = Math.max(rangeStart, rangeEnd - 5);
+    setPlayheadSec(startAt);
+    void startPlayback(rangeStart, rangeEnd, startAt);
+  }, [activeBuffer, selectionEnd, selectionStart, startPlayback]);
 
   const handleFilesAdded = useCallback(
     async (fileList: FileList | File[]) => {
@@ -1413,7 +1328,7 @@ export function AudioEditor() {
   const handleCanvasPointerMove = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       if (!dragRef.current.active || duration <= 0) return;
-      if (Math.abs(e.clientX - dragRef.current.startClientX) >= 3) {
+      if (Math.abs(e.clientX - dragRef.current.startClientX) >= 5) {
         dragRef.current.moved = true;
       }
       if (!dragRef.current.moved) return;
@@ -1439,11 +1354,16 @@ export function AudioEditor() {
         const t = clientXToTime(e.clientX);
         setPlayheadSec(t);
         if (isPlaying && activeBuffer) {
-          void startPlayback(0, activeBuffer.duration, t);
+          if (t >= activeBuffer.duration - 0.005 && !loopEnabled) {
+            stopPlaybackInternal(false);
+            setPlayheadSec(activeBuffer.duration);
+          } else {
+            void startPlayback(0, activeBuffer.duration, t);
+          }
         }
       }
     },
-    [activeBuffer, clientXToTime, duration, isPlaying, startPlayback]
+    [activeBuffer, clientXToTime, duration, isPlaying, loopEnabled, startPlayback, stopPlaybackInternal]
   );
 
   const selectionDuration = Math.max(0, selectionEnd - selectionStart);
@@ -1569,9 +1489,9 @@ export function AudioEditor() {
           </div>
 
           {/* Transport + Selection Range Controls */}
-          <div className="mt-4 grid grid-cols-1 gap-4 border-t border-[var(--border-subtle)] pt-4 lg:grid-cols-12 lg:items-center">
-            {/* Playback Transport */}
-            <div className="flex flex-wrap items-center gap-2 lg:col-span-5">
+          <div className="mt-4 flex flex-col gap-3 border-t border-[var(--border-subtle)] pt-4">
+            {/* Playback Transport & Quick Seek */}
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 disabled={!activeBuffer}
@@ -1624,10 +1544,45 @@ export function AudioEditor() {
                 <Repeat className="h-3.5 w-3.5" />
                 <span>循環</span>
               </button>
+
+              <div className="mx-0.5 hidden h-5 w-px bg-[var(--border-subtle)] sm:block" />
+
+              <button
+                type="button"
+                disabled={!activeBuffer}
+                onClick={() => handleSeekRelative(-10)}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                title="往前跳轉 10 秒"
+              >
+                <Rewind className="h-3.5 w-3.5" />
+                <span>-10s</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!activeBuffer}
+                onClick={() => handleSeekRelative(10)}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                title="往後跳轉 10 秒"
+              >
+                <FastForward className="h-3.5 w-3.5" />
+                <span>+10s</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!activeBuffer}
+                onClick={handlePlayLast5Seconds}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors hover:border-[#22C55E] hover:text-[#22C55E] disabled:cursor-not-allowed disabled:opacity-40"
+                title="跳至當前選取區段（或整段音檔）結尾前 5 秒並開始播放"
+              >
+                <SkipForward className="h-3.5 w-3.5 text-[#22C55E]" />
+                <span>尾端前 5 秒</span>
+              </button>
             </div>
 
             {/* Selection Inputs & Trim/Cut */}
-            <div className="flex flex-wrap items-center gap-2 lg:col-span-7 lg:justify-end">
+            <div className="flex flex-wrap items-center gap-2">
               <label className="flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1 font-mono text-xs">
                 <span className="text-[var(--text-muted)]">START(s)</span>
                 <input
@@ -1971,44 +1926,40 @@ export function AudioEditor() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <CrossfadeCurveDiagram mode={crossfadeCurve} />
-
-                <div className="flex flex-col justify-between gap-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3">
-                  <div>
-                    <div className="mb-2 flex items-center justify-between font-mono text-xs">
-                      <span className="text-[var(--text-secondary)]">交叉重疊時間 (Overlap)</span>
-                      <span className="text-[#22C55E]">{overlapSec.toFixed(2)}s</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="range"
-                        min={0}
-                        max={5}
-                        step={0.05}
-                        value={overlapSec}
-                        onChange={(e) => setOverlapSec(Number(e.target.value))}
-                        className="h-1.5 flex-1 cursor-pointer accent-[#22C55E]"
-                      />
-                      <input
-                        type="number"
-                        min={0}
-                        max={5}
-                        step={0.05}
-                        value={overlapSec}
-                        onChange={(e) =>
-                          setOverlapSec(Math.max(0, Math.min(5, Number(e.target.value) || 0)))
-                        }
-                        className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-1 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[#22C55E] focus:outline-none"
-                      />
-                    </div>
+              <div className="flex flex-col justify-between gap-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-3">
+                <div>
+                  <div className="mb-2 flex items-center justify-between font-mono text-xs">
+                    <span className="text-[var(--text-secondary)]">交叉重疊時間 (Overlap)</span>
+                    <span className="text-[#22C55E]">{overlapSec.toFixed(2)}s</span>
                   </div>
-                  <p className="font-mono text-[10px] leading-relaxed text-[var(--text-muted)]">
-                    {crossfadeCurve === "equal-power"
-                      ? "等功率曲線以 cos/sin 交疊，總能量恆定 (cos^2 + sin^2 = 1)，避免接點音量凹陷。"
-                      : "線性曲線以 1-t 與 t 交疊，適合高度相關或同相位的音訊銜接。"}
-                  </p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="range"
+                      min={0}
+                      max={5}
+                      step={0.05}
+                      value={overlapSec}
+                      onChange={(e) => setOverlapSec(Number(e.target.value))}
+                      className="h-1.5 flex-1 cursor-pointer accent-[#22C55E]"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      max={5}
+                      step={0.05}
+                      value={overlapSec}
+                      onChange={(e) =>
+                        setOverlapSec(Math.max(0, Math.min(5, Number(e.target.value) || 0)))
+                      }
+                      className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-1 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[#22C55E] focus:outline-none"
+                    />
+                  </div>
                 </div>
+                <p className="font-mono text-[10px] leading-relaxed text-[var(--text-muted)]">
+                  {crossfadeCurve === "equal-power"
+                    ? "等功率曲線以 cos/sin 交疊，總能量恆定 (cos^2 + sin^2 = 1)，避免接點音量凹陷。"
+                    : "線性曲線以 1-t 與 t 交疊，適合高度相關或同相位的音訊銜接。"}
+                </p>
               </div>
 
               <div className="mt-4 flex flex-wrap items-center justify-end gap-2.5">
